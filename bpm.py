@@ -237,6 +237,43 @@ def loudness(path):
         return None
 
 
+# BS.1770 K-weighting at 48 kHz: high shelf + high pass
+_K_STAGES = (((1.53512485958697, -2.69169618940638, 1.19839281085285), (1.0, -1.69065929318241, 0.73248077421585)),
+             ((1.0, -2.0, 1.0), (1.0, -1.99004745483398, 0.99007225036621)))
+_k_cache = {}
+
+
+def _k_weights(n):
+    """|H|^2 of the K filter at the rfft bins of an n sample frame, Parseval factors folded in."""
+    w = _k_cache.get(n)
+    if w is None:
+        z = np.exp(-1j * np.pi * np.arange(n // 2 + 1) * 2 / n)
+        h = np.ones(n // 2 + 1)
+        for b, a in _K_STAGES:
+            h = h * np.abs((b[0] + b[1] * z + b[2] * z * z) / (a[0] + a[1] * z + a[2] * z * z)) ** 2
+        h[1:(n + 1) // 2] *= 2  # bins counted twice by the real FFT
+        w = _k_cache[n] = h / (n * n)
+        if len(_k_cache) > 8:
+            _k_cache.pop(next(iter(_k_cache)))
+    return w
+
+
+def k_power(frame, rate=48000):
+    """K-weighted power of a float frame (samples x channels), summed over the channels: the unit of LUFS
+    (-0.691 + 10 log10 of its mean over 3 s = short-term loudness). Not 48 kHz: unweighted."""
+    x = np.asarray(frame, dtype=np.float32)
+    if x.ndim == 1:
+        x = x[:, None]
+    if rate != 48000 or len(x) < 64:
+        return float(np.mean(x * x) * x.shape[1])
+    spec = np.fft.rfft(x, axis=0)
+    return float(np.sum((spec.real ** 2 + spec.imag ** 2) * _k_weights(len(x))[:, None]))
+
+
+def lufs_of(power):
+    return -0.691 + 10 * np.log10(power) if power > 1e-10 else None
+
+
 def analyse(path, duration=None):
     """{'bpm', 'conf', 'beat'} where beat = a beat time in s from the start of the file."""
     if duration is None:

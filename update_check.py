@@ -2,11 +2,13 @@
 
 import re
 import threading
+import time
 import urllib.request
 
 REPO_URL = "https://github.com/fr33n0w/radio-lxst"
 VERSION_URL = "https://raw.githubusercontent.com/fr33n0w/radio-lxst/main/radio_lxst.py"
 CHECK_EVERY = 12 * 3600
+LAST = {}  # last check: {"v": version or None, "t": time}
 
 
 def _parts(v):
@@ -38,6 +40,7 @@ def watch(current, on_new, every=CHECK_EVERY):
         told = None
         while True:
             v = latest_version()
+            LAST.update(v=v, t=time.time())
             if newer(v, current) and v != told:
                 told = v
                 try:

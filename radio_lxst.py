@@ -25,6 +25,7 @@ except Exception:
     sys.modules["pycodec2"] = types.ModuleType("pycodec2")
 
 import bpm as bpmdet
+import master as mastering
 
 from LXST.Codecs import Opus
 from LXST.Codecs.libs.pyogg import opus, OpusEncoder
@@ -57,7 +58,7 @@ def keep_path():
 
 keep_path()
 
-__version__ = "0.7"
+__version__ = "0.8"
 
 APP_NAME = "lxst"
 ASPECT = "telephony"
@@ -87,6 +88,7 @@ CHANNELS = 2
 # audio moves in 60 ms frames; Steady only packs two of them in one 120 ms packet, so it changes live
 FRAME_MS = 60
 OUT_AVG_S = 3.0  # OUT level on the station display: seconds averaged (LUFS short-term is 3 s)
+METER_FRAMES = 60000 // 60  # frames of meter history kept (60 s): display, audiocheck
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 FRAME_BYTES = FRAME_SAMPLES * CHANNELS * 2
 MAX_QUEUE_FRAMES = int(3000 / FRAME_MS)
@@ -110,6 +112,7 @@ def quality_kb():
     return 28 if PACKET_MS >= 120 else 56
 # LXST phones (Sideband, rnphone, Columba) get the standard 60 ms Opus packets: Columba's decoder holds 60 ms at most
 PHONE_FRAME_MS = 60
+STEADY_MS = 120  # what a client gets when it asks for Steady
 ANSWER_DELAY = 1.0
 AUDIO_EXTS = (".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a", ".aac")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -227,6 +230,67 @@ def list_audio(folder):
     return sorted(out, key=lambda p: os.path.relpath(p, folder).lower())
 
 
+PLAYLIST_EXTS = (".m3u", ".m3u8", ".pls", ".xspf", ".wpl", ".asx")
+
+
+def read_playlist(path):
+    """Playlist file -> (audio files that exist, {reason: count} of the skipped entries)."""
+    import re
+    from urllib.parse import unquote, urlparse
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+        try:
+            text = raw.decode(enc)
+            if enc != "utf-16" or raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                break
+        except UnicodeDecodeError:
+            pass
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pls":
+        entries = list(re.findall(r"(?im)^\s*file\d+\s*=\s*(.+?)\s*$", text))
+    elif ext in (".xspf", ".wpl", ".asx") or text.lstrip().startswith("<"):
+        import html
+        found = re.findall(r"(?is)<location>\s*(.*?)\s*</location>", text)
+        found += re.findall(r"""(?i)<(?:media|ref|entryref)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""", text)
+        entries = [html.unescape(e) for e in found]
+    else:  # m3u / m3u8: one entry per line, # = comment or #EXTINF
+        entries = [l.strip() for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    base = os.path.dirname(os.path.abspath(path))
+    files, seen, skipped = [], set(), {}
+    for e in entries:
+        e = e.strip().strip('"')
+        low = e.lower()
+        if low.startswith("file:"):
+            u = urlparse(e)
+            e = unquote(u.path)
+            if u.netloc and u.netloc != "localhost":
+                e = "//" + u.netloc + e  # network share
+            if re.match(r"^/[A-Za-z]:", e):
+                e = e[1:]
+        elif re.match(r"^[a-z][a-z0-9+.-]+://", low):
+            skipped["URL"] = skipped.get("URL", 0) + 1
+            continue
+        p = os.path.normpath(os.path.join(base, os.path.expanduser(e.replace("\\", os.sep))))
+        if not p.lower().endswith(AUDIO_EXTS):
+            skipped["not supported"] = skipped.get("not supported", 0) + 1
+        elif not os.path.isfile(p):
+            skipped["missing"] = skipped.get("missing", 0) + 1
+        elif os.path.normcase(p) in seen:
+            skipped["twice"] = skipped.get("twice", 0) + 1
+        else:
+            seen.add(os.path.normcase(p))
+            files.append(p)
+    return files, skipped
+
+
+def playlist_report(name, files, skipped):
+    """One line about an imported playlist."""
+    s = f"{len(files)} track(s) from {name}"
+    if skipped:
+        s += " (skipped: " + ", ".join(f"{n} {k}" for k, n in skipped.items()) + ")"
+    return s
+
+
 class Playlist:
     """Track order of a folder, saved per folder in a json file (new files at the end, missing ones dropped).
     next() is the track after the last one picked in the order of now, so it can be edited while on air."""
@@ -267,6 +331,20 @@ class Playlist:
             if os.path.isdir(e) and self._under(path, e):
                 return os.path.join(os.path.basename(e), os.path.relpath(path, e))
         return os.path.basename(path)
+
+    def folder_count(self):
+        """Folders the listed tracks come from: the Input folder, each added folder, the folder of each added file."""
+        with self.lock:
+            cached = getattr(self, "_fc", None)
+            if cached and cached[0] == self.version:
+                return cached[1]
+            roots = [self.folder] + [e for e in self.extra or () if os.path.isdir(e)]
+            seen = set()
+            for p in self.order:
+                root = next((r for r in roots if self._under(p, r)), None)
+                seen.add(os.path.normcase(root or os.path.dirname(p)))
+            self._fc = (self.version, len(seen))
+            return len(seen)
 
     def _key(self, path):
         # saved: relative inside the folder, absolute for added tracks (join() keeps an absolute one)
@@ -446,7 +524,8 @@ class Playlist:
         if self._forced in self.order:
             p, self._forced = self._forced, None
             return p
-        self._forced = None
+        if self.scanned:  # not read yet (Restart on a big folder): the track may still come
+            self._forced = None
         i = self.order.index(self.current) + 1 if self.current in self.order else self._idx
         return self.order[i] if i < len(self.order) else None
 
@@ -459,10 +538,14 @@ class Playlist:
             with self.lock:
                 if not self.order:
                     return None
-                if self.shuffle:
-                    random.shuffle(self.order)
-                    self._changed()
-                p = self.order[0]
+                if self._forced in self.order:
+                    p, self._forced = self._forced, None
+                else:
+                    self._forced = None
+                    if self.shuffle:
+                        random.shuffle(self.order)
+                        self._changed()
+                    p = self.order[0]
         with self.lock:
             self.current = p
             self._idx = self.order.index(p)
@@ -517,6 +600,162 @@ class Playlist:
                 have.sort(key=vals.get, reverse=reverse)  # stable: ties keep A-Z
                 self.order = have + sorted((p for p in self.order if vals[p] is None), key=name)
             self._changed()
+
+
+JINGLE_ORDERS = ("name", "random")
+JINGLE_SHOWN_MAX = 300  # jingle rows the playlist view shows ahead
+
+
+class Jingles:
+    """Files of a folder played between the tracks of a folder playlist, one every N tracks, by name in
+    turn or at random (a whole round before one comes again). Settings read live from s: jingle_on,
+    jingle_folder, jingle_every, jingle_order, jingle_show."""
+
+    def __init__(self, s):
+        self.s = s
+        self.lock = threading.RLock()
+        self.count = 0      # tracks since the last jingle
+        self.last = None    # last jingle played
+        self.anchor = None  # track the last jingle came after
+        self.removed = set()  # tracks whose next jingle the user removed
+        self._queue = []    # random: the next ones, a round or more
+        self._files, self._files_t, self._files_dir = [], 0.0, None
+        self.version = 0    # bumped at every change: the playlist views redraw their jingle rows
+
+    def folder(self):
+        return (self.s.get("jingle_folder") or "").strip()
+
+    def every(self):
+        try:
+            return max(1, min(99, int(self.s.get("jingle_every") or 4)))
+        except (TypeError, ValueError):
+            return 4
+
+    def order(self):
+        return self.s.get("jingle_order") if self.s.get("jingle_order") in JINGLE_ORDERS else "name"
+
+    def on(self):
+        return bool(self.s.get("jingle_on")) and bool(self.files())
+
+    def files(self):
+        """Audio files of the folder by name, read again at most every 5 s (new jingles without a restart)."""
+        with self.lock:
+            d = self.folder()
+            if d != self._files_dir or time.monotonic() - self._files_t > 5:
+                try:
+                    fs = list_audio(d) if d and os.path.isdir(d) else []
+                except OSError:
+                    fs = []
+                if fs != self._files:
+                    self.version += 1
+                self._files, self._files_t, self._files_dir = fs, time.monotonic(), d
+            return list(self._files)
+
+    def name(self, path):
+        return os.path.splitext(os.path.basename(path))[0] if path else ""
+
+    def track(self, pl=None, old=None, new=None):
+        """A playlist track starts; with a jump (Play now) from old to new the jingle rows stay where they were."""
+        with self.lock:
+            items = pl.items() if pl is not None and old is not None else []
+            if old in items and new in items:
+                self.count = (self.count + items.index(new) - items.index(old) - 1) % self.every() + 1
+            else:
+                self.count += 1
+            self.version += 1
+
+    def pick(self, after):
+        """At the end of track after: the jingle to play, None when not due or removed by the user."""
+        with self.lock:
+            removed = after in self.removed
+            self.removed.discard(after)
+            if not self.due():
+                return None
+            if removed:
+                self.count = 0
+                self.version += 1
+                return None
+            return self.take(after)
+
+    def remove_at(self, pl, after, src=None):
+        """Remove the jingle row after track index after (-1 = before the first). Error text or None."""
+        items = pl.items()
+        anchor = items[after] if 0 <= after < len(items) else None
+        live = src is not None and getattr(src, "playlist", None) is pl
+        with self.lock:
+            if live and getattr(src, "_is_jingle", False) and anchor == self.anchor:
+                return "that jingle is already playing"
+            self.removed.add(anchor)
+            self.version += 1
+        return None
+
+    def due(self):
+        return self.on() and self.count >= self.every()
+
+    def upcoming(self, n):
+        """The next n jingles, in the order they will play."""
+        fs = self.files()
+        if not fs or n <= 0:
+            return []
+        with self.lock:
+            if self.order() == "name":
+                after = self.last.lower() if self.last else None  # same order as list_audio: one folder
+                i = next((k for k, p in enumerate(fs) if after is not None and p.lower() > after), 0)
+                return [fs[(i + k) % len(fs)] for k in range(n)]
+            have = set(fs)
+            self._queue = [p for p in self._queue if p in have]
+            while len(self._queue) < n:
+                rnd = list(fs)
+                random.shuffle(rnd)
+                prev = self._queue[-1] if self._queue else self.last
+                if len(rnd) > 1 and rnd[0] == prev:  # never the same one twice in a row
+                    rnd[0], rnd[-1] = rnd[-1], rnd[0]
+                self._queue += rnd
+            return self._queue[:n]
+
+    def take(self, after=None):
+        """The jingle to play now, None when there is none; counting starts again."""
+        with self.lock:
+            nxt = self.upcoming(1)
+            if not nxt:
+                return None
+            if self.order() == "random":
+                self._queue.pop(0)
+            self.last, self.count, self.anchor = nxt[0], 0, after
+            self.version += 1
+            return nxt[0]
+
+    def reset(self):
+        with self.lock:
+            self.count = 0
+            self.removed.clear()
+            self.version += 1
+
+    def slots(self, pl, src=None):
+        """Jingle rows of a playlist view: [(after track index, name, on air)], -1 = before the first track.
+        [] when off or not shown."""
+        if not (self.s.get("jingle_show", True) and self.on()):
+            return []
+        items = pl.items()
+        live = src is not None and getattr(src, "playlist", None) is pl
+        cur = items.index(pl.current) if live and pl.current in items else -1
+        every, out = self.every(), []
+        with self.lock:
+            # on air, or taken and waiting for its track to end: right after the track it follows
+            anchor = items.index(self.anchor) if self.anchor in items else -1
+            if live and getattr(src, "jingle_on_air", False):
+                out.append((anchor, self.name(src.now_path), True))
+            elif live and getattr(src, "_is_jingle", False):
+                out.append((anchor, self.name(self.last), False))
+            at = cur + (max(0, every - self.count) if live else every)
+            slots = []
+            while at < len(items) and len(slots) < JINGLE_SHOWN_MAX:
+                if (items[at] if at >= 0 else None) not in self.removed:
+                    slots.append(at)
+                at += every
+            for at, p in zip(slots, self.upcoming(len(slots))):
+                out.append((at, self.name(p), False))
+        return out
 
 
 def _ramp(n, up):
@@ -741,13 +980,34 @@ def tag_title(tags, name):
     return f"{artist} - {t.get('title') or name}"
 
 
+def _tag_text(s):
+    """A tag as sent: UTF-8, else Latin-1/cp1252 (many ICY servers and old tags)."""
+    if not isinstance(s, str):
+        return s
+    b = s.encode("utf-8", "surrogateescape")
+    for enc in ("utf-8", "cp1252", "latin-1"):
+        try:
+            return b.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return s
+
+
+def ffprobe_json(args, timeout):
+    """ffprobe -of json with the tags' bytes as they are (its default turns non UTF-8 into "?")."""
+    out = subprocess.run(["ffprobe", "-v", "error", *args[:-1], "-of", "json=sv=ignore", args[-1]],
+                         capture_output=True, timeout=timeout,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    fmt = json.loads(out.decode("utf-8", "surrogateescape") or "{}").get("format") or {}
+    if isinstance(fmt.get("tags"), dict):
+        fmt["tags"] = {k: _tag_text(v) for k, v in fmt["tags"].items()}
+    return fmt
+
+
 def probe_track(path):
     """(length in s or None, tags dict) with one ffprobe."""
     try:
-        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags",
-                              "-of", "json", path], capture_output=True, timeout=10,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        fmt = json.loads(out.decode("utf-8", "replace") or "{}").get("format") or {}
+        fmt = ffprobe_json(["-show_entries", "format=duration:format_tags", path], 10)
         d = float(fmt.get("duration") or 0)
         return (d if d > 0 else None), fmt.get("tags") or {}
     except Exception:
@@ -763,8 +1023,11 @@ class Source:
 
     def __init__(self, url=None, folder=None, shuffle=False, fade=0, mix=0, trim=False, playlist=None,
                  beats=0, bpm_of=None, mix_log=None, norm=None, loop_out=False, loop_in=False, loop_n=8,
-                 loop_times=4):
+                 loop_times=4, resume=None, jingles=None):
         self.url, self.folder, self.shuffle = url, folder, shuffle
+        self.jingles = jingles  # folder: Jingles played between the tracks
+        self._is_jingle = False  # the file being read is a jingle
+        self.jingle_on_air = False
         self.fade, self.mix, self.trim = fade, mix, trim
         self.beats, self.bpm_of = beats, bpm_of
         self.loop_out, self.loop_in, self.loop_n, self.loop_times = loop_out, loop_in, loop_n, loop_times
@@ -775,6 +1038,7 @@ class Source:
         self.mix_log = mix_log  # file: one JSON line per change of track with beatmix on
         self.norm = norm  # () -> target LUFS or None: each track gets the gain to reach it (loudness from bpm_of)
         self._gain = 1.0  # gain of the track being added
+        self.norm_info = {}  # path -> Normalize of that track (last few), for audiocheck
         self._out_diag = None  # why the track that ended left no beatmix tail
         self._check = None  # beatmix being read: both tracks kept to measure how their kicks line up
         self.mix_window = None  # (start, end) monotonic s of the mix being heard
@@ -793,6 +1057,7 @@ class Source:
         self.proc = None
         self._skip = False
         self._seek = None  # s in the track on air asked by the station bar
+        self.resume = resume  # (path, s): the first track starts there (station Restart)
         self.stream_name = ""  # icy-name of a stream URL
         self.stream_title = ""  # its StreamTitle (track), when the server sends it
         self.track_dur = None  # s, folder tracks only
@@ -804,11 +1069,8 @@ class Source:
         # icy-name and StreamTitle (Icecast/Shoutcast), not every server sends them: one short read every 20 s
         while self.running:
             try:
-                out = subprocess.run(["ffprobe", "-v", "error", "-user_agent", UA, "-show_entries",
-                                      "format_tags=icy-name,StreamTitle", "-of", "json", self.url],
-                                     capture_output=True, text=True, timeout=20,
-                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-                tags = (json.loads(out or "{}").get("format") or {}).get("tags") or {}
+                tags = ffprobe_json(["-user_agent", UA, "-show_entries", "format_tags=icy-name,StreamTitle",
+                                     self.url], 20).get("tags") or {}
                 self.stream_name = str(tags.get("icy-name") or self.stream_name).strip()[:64]
                 title = str(tags.get("StreamTitle") or "").strip().strip("-").strip()[:64]
                 if title != self.stream_title:
@@ -839,6 +1101,9 @@ class Source:
         wait = (self._cur - self._flushed) / SAMPLE_RATE + len(self.frames) * FRAME_MS / 1000
         self.now_playing, self.now_path, self.state = name, path, "playing"
         self.track_dur, self._track_t0, self._track_lead = self._next_dur, time.monotonic() + wait, lead
+        self.jingle_on_air = self._is_jingle
+        if self._is_jingle:  # not a track: no played mark, not in the stats
+            return
         if path and self.playlist:
             self.playlist.mark_played(path)
         if self.on_track:
@@ -887,7 +1152,17 @@ class Source:
         fails = 0
         while self.running:
             pl.shuffle = self.shuffle  # the GUI changes it live
-            f = pl.next()
+            jg, f = self.jingles, None
+            # a Play now or a restart goes first, the jingle after it
+            jump = pl._forced is not None or self.resume is not None
+            if jg and not jump:
+                f = jg.pick(pl.current)
+            self._is_jingle = f is not None
+            if f is None:
+                old = pl.current
+                f = pl.next()
+                if f is not None and jg:
+                    jg.track(pl, old, f) if jump else jg.track()
             if f is None:
                 self.state = "no audio files"
                 time.sleep(10)
@@ -924,8 +1199,17 @@ class Source:
         except Exception:
             return 1.0
         if lufs is None:
+            if target is not None:
+                self._norm_note(path, {"target": target, "lufs": None, "gain_db": 0.0, "capped": False})
             return 1.0
-        return float(10 ** (norm_gain_db(target, lufs) / 20))
+        g = norm_gain_db(target, lufs)
+        self._norm_note(path, {"target": target, "lufs": lufs, "gain_db": g, "capped": g < target - lufs})
+        return float(10 ** (g / 20))
+
+    def _norm_note(self, path, info):
+        self.norm_info[path] = info
+        while len(self.norm_info) > 4:
+            self.norm_info.pop(next(iter(self.norm_info)))
 
     def _bpm_info(self, path):
         try:
@@ -1131,11 +1415,13 @@ class Source:
     def _play_file(self, path):
         self._check = None  # a mix into a track too short to read it all is not measured
         self._seek = None   # a seek asked for the track before does not move this one
+        resume_t = self.resume[1] if self.resume and self.resume[0] == path else None
+        self.resume = None
         self._gain = self._track_gain(path)
         sr = SAMPLE_RATE
         fade = int(max(0, self.fade) * sr)
         mix = int(max(0, self.mix) * sr)
-        beats = int(max(0, self.beats or 0))
+        beats = 0 if self._is_jingle else int(max(0, self.beats or 0))  # a jingle mixes or fades, no beatmix
         trim = self.trim
         info = self._bpm_info(path) if beats else None
         tl, plan = self._tail, None
@@ -1192,6 +1478,10 @@ class Source:
             d.update(loop_out=lout if times > 1 else 0, loop_in=lin, loop_times=times)
             plan = self._align_in(path, tl, plan, d, lin_w, times)
         cmd = _track_cmd(path, plan)
+        skip = resume_t if resume_t and not plan else 0.0
+        if skip:
+            i = cmd.index("-i")
+            cmd[i:i] = ["-ss", f"{skip:.3f}"]
         try:
             self.proc = proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -1242,9 +1532,9 @@ class Source:
 
         def begin():
             if info and not plan:
-                self._grid = _Grid(self._cur, lead / sr, info[1], 60 / info[0])
+                self._grid = _Grid(self._cur, lead / sr + skip, info[1], 60 / info[0])
             # a loop in holds the track at its start: the bar counts from that much earlier
-            self._track_started(shown, (plan[0] - loop_extra / sr * plan[2][0] if plan else lead / sr), path)
+            self._track_started(shown, (plan[0] - loop_extra / sr * plan[2][0] if plan else lead / sr + skip), path)
 
         lbuf = []  # loop in: the start of the incoming track, gathered until the loop and its seam are read
 
@@ -1600,8 +1890,12 @@ class Listener:
         self.sent_bytes = 0
         self.failed = 0
         self.client = False  # a radio-lxst client (sent its name in the call): takes packets longer than 60 ms
+        self.steady = False  # the client asked for Steady (120 ms) whatever the station sends
+        self.app = ""  # program and version the client sent (radio-lxst 0.8+)
 
     def packet_ms(self):
+        if self.client and self.steady:
+            return STEADY_MS
         return PACKET_MS if self.client or not PHONE_60 else PHONE_FRAME_MS
 
     @property
@@ -1624,8 +1918,13 @@ class Radio:
         self.identity, self.name = identity, name
         self.storage = storage or os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage")
         self.lx = None  # StationLXMF, made when LXMF is first switched on
+        self.page = None  # station_page.PageNode, set by station_ctl.Station
+        self.chat = None  # station_rrc.StationChat, set by station_ctl.Station
+        self.admin_run = None  # (line, who) -> reply lines: station commands by LXMF from the admins
+        self.admin_on = True
         self._lxmf_every_h = 3
         self.last_lxmf_announce = 0
+        self.last_page_announce = 0  # the NomadNet node, on its own interval (PageNode)
         self.source = None
         self._old_source = None  # still playing during a source switch, until the crossfade ends
         self._xf_pos = self._xf_len = 0
@@ -1633,6 +1932,7 @@ class Radio:
         self.monitor = None  # local listening, a Player from radio_client
         self.on_air = False
         self.announce_on_start = True
+        self.quiet_start = False  # after a Restart: on air again without announce and subscriber messages
         self._every = 60
         self.last_announce = 0
         self.announce_pending = False  # one held back by the 10 min gap: sent when the gap is over
@@ -1640,7 +1940,9 @@ class Radio:
         self.stamps_ready = False
         self.pending_source = None  # On air pressed while stamps are still being made
         self.listeners = {}
+        self.banned = load_banned(self.storage)  # call IDs (identity hashes) not let in
         self.slots = 0  # max listeners, 0 = no limit
+        self.show_name = ""  # transmission name (show/playlist), shown before the track
         self.lock = threading.Lock()
         self.encoders = {}
         self._half = None  # first 60 ms of a Steady packet
@@ -1648,15 +1950,17 @@ class Radio:
         self.peak_listeners = 0
         self.total_bytes = 0
         self.max_late = 0.0
-        self.out_power = 0.0  # what goes on air, 3 s average (L+R power, like LUFS without its weighting)
+        self.meter = deque(maxlen=METER_FRAMES)  # per frame on air: (time, peak L, peak R, limiter dB, K power, mean square)
         self.norm_lufs = None  # Normalize target for folder tracks, None = off
         self.underruns = 0  # empty frames of a playing folder source
         self._underrun_log = 0.0
         self.levels = (0.0, 0.0)
+        self.spec_frame = None  # last frame on air, for the display's analyser
         self.on_air_since = None
         self.gain_db = 0.0
         self.limiter_on = True
         self.limiter = Limiter()
+        self.master = mastering.Master()  # filters, EQ, leveler, compressor, saturator: before volume and limiter
 
         self.dest = RNS.Destination(identity, RNS.Destination.IN, RNS.Destination.SINGLE, APP_NAME, ASPECT)
         self.dest.set_link_established_callback(self._link_established)
@@ -1713,10 +2017,50 @@ class Radio:
         elif self.lx:
             self.lx.set_enabled(bool(on))
 
+    def _send_off(self, lst, why):
+        """BUSY + the reason: Sideband/rnphone hang up as busy, our clients show why and do not call back."""
+        lst.state = why
+        self._send_meta([lst], dict(self.meta(), x=why))
+        self._signal(lst.link, [STATUS_BUSY])
+        threading.Timer(2.0, lst.link.teardown).start()
+
+    def kick(self, call_id, ban=False):
+        """Cut a listener off (ban: and keep it out). Returns the labels of the listeners cut off."""
+        if ban:
+            self.banned.add(call_id)
+            save_banned(self.storage, self.banned)
+        with self.lock:
+            hit = [l for l in self.listeners.values() if l.name == call_id and l.state not in ("kicked", "banned")]
+        for l in hit:
+            RNS.log(f"Listener {l.label} {'banned' if ban else 'kicked'}", RNS.LOG_NOTICE)
+            self._send_off(l, "banned" if ban else "kicked")
+        return [l.label for l in hit]
+
+    def unban(self, call_id):
+        if call_id not in self.banned:
+            return False
+        self.banned.discard(call_id)
+        save_banned(self.storage, self.banned)
+        return True
+
     def is_subscribed(self, identity):
         if not identity or not self.lx:
             return False
         return RNS.Destination.hash(identity, "lxmf", "delivery").hex() in self.lx.subs
+
+    def is_admin(self, identity):
+        """The caller's LXMF address is in admins.json (read again only when the file changes)."""
+        if not identity:
+            return False
+        import station_lxmf as sl
+        path = os.path.join(self.storage, sl.ADMINS_FILE)
+        try:
+            m = os.path.getmtime(path)
+        except OSError:
+            return False
+        if getattr(self, "_admins", (None,))[0] != m:
+            self._admins = (m, set(sl.load_admins(self.storage)))
+        return RNS.Destination.hash(identity, "lxmf", "delivery").hex() in self._admins[1]
 
     @property
     def lxmf_every_h(self):
@@ -1727,6 +2071,7 @@ class Radio:
         self._lxmf_every_h = max(LXMF_MIN_EVERY_H, int(hours))
 
     def _stamp_dests(self):
+        # the NomadNet page makes its own stamp after these (station_page.PageNode)
         return (self.dest, self.station) + ((self.lx.dest,) if self.lxmf_on else ())
 
     @property
@@ -1739,11 +2084,28 @@ class Radio:
             return
         t = time.time()
         try:
-            d._await_stamp()
+            self._stamp_child(d)
+            d._await_stamp()  # from disk when the child made it
         except Exception as e:
             RNS.log(f"Stamp for {RNS.prettyhexrep(d.hash)} failed: {e}", RNS.LOG_ERROR)
         if time.time() - t > 1:
             RNS.log(f"Stamp for {RNS.prettyhexrep(d.hash)} ready in {time.time() - t:.0f} s", RNS.LOG_NOTICE)
+
+    @staticmethod
+    def _stamp_child(d):
+        """A stamp made in a child process at low priority. In this process (one core on Windows)
+        it holds the GIL and the send loop stalls: gaps for the listeners."""
+        from RNS.Stamps import load_destination_stamp, store_destination_stamp
+        material, value = d.stamp_material(), d.target_value
+        if load_destination_stamp(d.hash, material, value) is not None:
+            return
+        import subprocess
+        flags = 0x00004000 | 0x08000000 if sys.platform == "win32" else 0  # below normal priority, no console
+        nice = (lambda: os.nice(10)) if sys.platform != "win32" else None
+        out = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "client_lxmf.py"),
+                              "--stamp", material.hex(), str(value)], capture_output=True, text=True,
+                             creationflags=flags, preexec_fn=nice, timeout=6 * 3600).stdout.split()
+        store_destination_stamp(d.hash, bytes.fromhex(out[-2]), float(out[-1]))
 
     def _prepare_stamps(self):
         """Make the announce stamps (RNS 1.6.1+) before going on air: done once, then reused from disk."""
@@ -1754,6 +2116,7 @@ class Radio:
             for d in todo:
                 t = time.time()
                 try:
+                    self._stamp_child(d)  # in this process the GIL freezes the GUI for minutes
                     d._await_stamp()
                 except Exception as e:
                     RNS.log(f"Stamp for {RNS.prettyhexrep(d.hash)} failed: {e}", RNS.LOG_ERROR)
@@ -1785,10 +2148,15 @@ class Radio:
         self.on_air = True
         self.on_air_since = time.time()
         RNS.log(f"{self.name} on air", RNS.LOG_NOTICE)
-        if self.announce_on_start:
+        quiet, self.quiet_start = self.quiet_start, False
+        if self.announce_on_start and not quiet:
             self.announce()
-        if self.lxmf_on:
+        if self.lxmf_on and not quiet:
             self.lx.notify_on_air()
+        # after a restart too (the room heard it was restarting); a moment later: the track is known by then
+        t = threading.Timer(3, lambda: self.on_air and self.room_notice("rrc_on_air"))
+        t.daemon = True
+        t.start()
 
     def switch_source(self, source, fade_s=0):
         """Change the audio source while on air, listeners stay connected.
@@ -1869,6 +2237,8 @@ class Radio:
             self.source.stop()
             self.source = None
         self.levels = (0.0, 0.0)
+        self.spec_frame = None
+        self.meter.clear()
         RNS.log(f"{self.name} off air", RNS.LOG_NOTICE)
 
     def announce(self):
@@ -1892,6 +2262,8 @@ class Radio:
                  ("station", lambda: self.station.announce(app_data=self.station_info()))]
         if lxmf:
             parts.append(("LXMF", self.lx.announce))
+        if self.page and self.page.due():
+            parts.append(("NomadNet", self.page.announce))
         for i, (_, send) in enumerate(parts):
             if i:
                 time.sleep(ANNOUNCE_SPACING)
@@ -1916,17 +2288,28 @@ class Radio:
         # clients see "Live streaming" plus the stream track title when there is one
         return "Live streaming" + (f" - {src.stream_title}" if src.stream_title else "")
 
-    def now_playing_text(self):
+    def track_text(self):
         src = self.shown_source
         return (src.now_playing or "-" if src.folder else self.live_np(src)) if src else "-"
+
+    def now_playing_text(self):
+        t = self.track_text()
+        return f"{self.show_name} | {t}" if self.show_name and t != "-" else t
 
     def meta(self):
         with self.lock:
             n = sum(1 for l in self.listeners.values() if l.state == "listening")
         src = self.shown_source
         np_ = (src.now_playing if src.folder else self.live_np(src)) if src else ""
-        m = {"v": __version__, "n": self.name[:48], "l": n, "s": self.slots, "np": np_[:64],
+        if np_ and self.show_name:
+            np_ = f"{self.show_name} | {np_}"
+        m = {"v": __version__, "n": self.name[:48], "l": n, "s": self.slots, "np": np_[:112],
              "kb": quality_kb(), "air": self.on_air}
+        if self.show_name:
+            m["t"] = self.show_name[:48]
+        ch = self.chat
+        if ch is not None and ch.joined and ch.want:
+            m["rh"], m["rr"] = ch.want[0], ch.room  # its RRC room, for the player's Join
         prog = src.track_progress(clamp=False) if src and hasattr(src, "track_progress") else None
         if src and src.stream_name:
             m["sn"] = src.stream_name[:64]  # stream name only, never the URL or the device
@@ -2028,6 +2411,10 @@ class Radio:
             return
         lst.identity = identity
         lst.lookup_user()
+        if identity.hash.hex() in self.banned:
+            RNS.log(f"Listener {lst.label} refused: banned", RNS.LOG_NOTICE)
+            self._send_off(lst, "banned")
+            return
         if self.is_full(but=lst):
             # BUSY: Sideband/rnphone show "busy", our clients "station full"
             lst.state = "full"
@@ -2072,6 +2459,14 @@ class Radio:
                 RNS.log(f"Listener {lst.name} is a radio-lxst client: {PACKET_MS} ms packets", RNS.LOG_VERBOSE)
                 if lst.state == "listening":
                     self._send_meta([lst], self.meta())
+        if isinstance(info, dict) and "ms" in info and (info["ms"] == STEADY_MS) != lst.steady:
+            lst.steady = info["ms"] == STEADY_MS
+            RNS.log(f"Listener {lst.label} asks for {'Steady (120 ms)' if lst.steady else 'the station quality'}",
+                    RNS.LOG_NOTICE)
+            if lst.state == "listening":
+                self._send_meta([lst], self.meta())
+        if isinstance(info, dict) and info.get("a"):
+            lst.app = "".join(c for c in f"{info['a']} {info.get('v', '')}" if c.isprintable()).strip()[:24]
         if isinstance(info, dict) and info.get("n"):
             name = "".join(c for c in str(info["n"]) if c.isprintable()).strip()[:32]
             if name and name != lst.user:
@@ -2129,15 +2524,19 @@ class Radio:
                 frame = self._switch_frame(old, src)
                 if frame is None:
                     self.levels = (0.0, 0.0)
+                    self.meter.append((time.monotonic(), 0.0, 0.0, 0.0, 0.0, 0.0))
                     continue
             else:
                 try:
                     pcm = src.frames.popleft()
                 except IndexError:
                     self.levels = (0.0, 0.0)
+                    self.meter.append((time.monotonic(), 0.0, 0.0, 0.0, 0.0, 0.0))
                     self._underrun(src)
                     continue
                 frame = pcm_frame(src, pcm)
+            if self.master.active:
+                frame = self.master.process(frame)
             if self.gain_db:
                 frame = frame * 10 ** (self.gain_db / 20)
             if self.limiter_on:
@@ -2147,7 +2546,10 @@ class Radio:
                 frame = np.clip(frame, -1.0, 1.0)
             peak = np.abs(frame).max(axis=0)
             self.levels = (float(peak[0]), float(peak[1]))
-            self.out_power += (float(np.mean(frame * frame)) * 2 - self.out_power) * (FRAME_MS / 1000 / OUT_AVG_S)
+            self.spec_frame = frame  # the display's analyser takes it from here
+            self.meter.append((time.monotonic(), self.levels[0], self.levels[1],
+                               self.limiter.reduction_db if self.limiter_on else 0.0, bpmdet.k_power(frame),
+                               float(np.mean(frame * frame))))
             mon = self.monitor
             if mon is not None:
                 mon.push(frame)
@@ -2187,6 +2589,32 @@ class Radio:
                     lst.sent_bytes += len(data)
                     self.total_bytes += len(data)
 
+    def meter_recent(self, seconds):
+        """Meter rows of the last seconds on air, oldest first."""
+        rows = list(self.meter)  # a copy in one step: the audio thread keeps appending
+        cut = time.monotonic() - seconds
+        i = len(rows)
+        while i and rows[i - 1][0] >= cut:
+            i -= 1
+        return rows[i:]
+
+    def out_lufs(self, seconds=OUT_AVG_S):
+        """K-weighted loudness of what went on air (3 s = LUFS short-term, ungated), None when silent."""
+        rows = self.meter_recent(seconds)
+        return bpmdet.lufs_of(sum(r[4] for r in rows) / len(rows)) if rows else None
+
+    def out_rms(self, seconds=OUT_AVG_S):
+        """dBFS RMS of what went on air, both channels, no weighting (full scale sine = -3 dB), None when silent."""
+        rows = self.meter_recent(seconds)
+        ms = sum(r[5] for r in rows) / len(rows) if rows else 0.0
+        return 10 * np.log10(ms) if ms > 1e-10 else None
+
+    def norm_now(self):
+        """Normalize of the track on air: {target, lufs, gain_db, capped}, None when not a folder track."""
+        src = self.source
+        path = getattr(src, "now_path", None)
+        return getattr(src, "norm_info", {}).get(path) if path else None
+
     def snapshot(self):
         with self.lock:
             ls = list(self.listeners.values())
@@ -2195,7 +2623,7 @@ class Radio:
         for l in ls:
             on = l.state == "listening"
             rows.append({
-                "id": l.name, "user": l.user, "state": l.state, "sub": self.is_subscribed(l.identity), "profile": self.profile_label(l) if on else "",
+                "id": l.name, "user": (f"{l.user} (admin)".strip() if self.is_admin(l.identity) else l.user), "app": l.app or ("older client" if l.client else "phone"), "state": l.state, "sub": self.is_subscribed(l.identity), "profile": self.profile_label(l) if on else "",
                 "time": now - l.since if on else 0,
                 "kbps": l.sent_bytes * 8 / max(1, now - l.since) / 1000 if on else 0,
                 "lost": l.failed,
@@ -2211,10 +2639,12 @@ class Radio:
             "mixing": src.mixing() if src and hasattr(src, "mixing") else False,
             "live_text": src.live_text() if src else "",
             "levels": self.levels, "late_ms": self.max_late * 1000,
-            "out_db": -0.691 + 10 * np.log10(self.out_power) if self.on_air and self.out_power > 1e-9 else None,
+            "out_db": self.out_lufs() if self.on_air else None,
+            "out_rms": self.out_rms() if self.on_air else None,
             "gain_db": self.gain_db, "limiter_on": self.limiter_on,
             "ceiling_db": self.limiter.ceiling_db,
             "reduction_db": self.limiter.reduction_db if self.limiter_on and self.on_air else 0.0,
+            "master": self.master.state() if self.on_air else {},
             "next_announce": (self.last_announce + self.announce_every_min * 60 - now)
             if self.on_air and self.announce_every_min else None,
             "announce_wait": self.announce_wait(),
@@ -2222,6 +2652,21 @@ class Radio:
             "stamps_total": self.stamps_total,
             "waiting": self.pending_source is not None,
         }
+
+    def room_notice(self, key):
+        """A station line in its RRC room (a Replies key, rrc_...), sent now: the caller may quit next."""
+        ch = self.chat
+        if ch is not None and ch.want:
+            try:
+                ch.notice(key)
+            except Exception as e:
+                RNS.log(f"RRC chat: {key} not said: {e}", RNS.LOG_WARNING)
+
+    def going_off(self):
+        """Stop chosen (not a restart): the room hears it, the subscribers get a message."""
+        self.room_notice("rrc_off_air")
+        if self.lxmf_on and self.lx:
+            self.lx.notify_off_air()
 
     def status_text(self):
         s = self.snapshot()
@@ -2247,6 +2692,61 @@ def load_identity(path):
     return ident
 
 
+IDENTITY_BACKUPS = "identity_backups"
+
+
+def identity_text(ident):
+    """The private key as base32 (rnid --export -B reads it back)."""
+    import base64
+    return base64.b32encode(ident.get_private_key()).decode()
+
+
+def identity_parse(data):
+    """An identity from a file's bytes or pasted text: raw 64 bytes, hex, base32 or base64. None if it is none of them."""
+    import base64
+    import binascii
+    raw = [data] if isinstance(data, bytes) and len(data) == 64 else []
+    try:
+        text = "".join((data.decode() if isinstance(data, bytes) else data).split())
+    except UnicodeDecodeError:
+        text = ""
+    for dec in (bytes.fromhex, lambda t: base64.b32decode(t.upper() + "=" * (-len(t) % 8)),
+                lambda t: base64.b64decode(t + "=" * (-len(t) % 4), validate=True),
+                lambda t: base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))):
+        try:
+            raw.append(dec(text))
+        except (ValueError, binascii.Error):
+            pass
+    for b in raw:
+        if len(b) == 64:
+            ident = RNS.Identity.from_bytes(b)
+            if ident:
+                return ident
+    return None
+
+
+def identity_backup(path):
+    """A copy of the identity file in identity_backups next to it, named by hash and time. The copy's path or None."""
+    if not os.path.isfile(path):
+        return None
+    ident = RNS.Identity.from_file(path)
+    d = os.path.join(os.path.dirname(os.path.abspath(path)), IDENTITY_BACKUPS)
+    os.makedirs(d, exist_ok=True)
+    name = f"{os.path.basename(path)}_{ident.hash.hex() if ident else 'unreadable'}_{time.strftime('%Y%m%d-%H%M%S')}"
+    dst = os.path.join(d, name)
+    import shutil
+    shutil.copy2(path, dst)
+    return dst
+
+
+def identity_replace(path, ident):
+    """Old identity backed up, then the new one written in its place (atomic). The backup's path or None."""
+    bak = identity_backup(path)
+    ident.to_file(path + ".tmp")
+    os.replace(path + ".tmp", path)
+    return bak
+
+
 def lock_station(storage):
     """One station per storage folder (= identity folder): returns the lock (keep it open) or None if taken."""
     os.makedirs(storage, exist_ok=True)
@@ -2265,6 +2765,79 @@ def lock_station(storage):
         return None
 
 
+BANNED_FILE = "banned.json"
+RESTART_FILE = "restart.json"  # announce times and track handed from the old station to the new one
+
+
+def load_banned(storage):
+    try:
+        with open(os.path.join(storage, BANNED_FILE), encoding="utf-8") as f:
+            return {h for h in json.load(f) if isinstance(h, str) and len(h) == 32}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def save_banned(storage, banned):
+    path = os.path.join(storage, BANNED_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+        json.dump(sorted(banned), f, indent=1)
+    os.replace(path + ".tmp", path)
+
+
+def restart_save(radio, notify=None, new_identity=False):
+    """For the station started next: on air?, track and position, announce times, who asked (LXMF hash).
+    new_identity: only on air and track, the new identity announces as a new station."""
+    src = radio.source if radio.on_air else None
+    prog = src.track_progress() if src and getattr(src, "folder", None) else None
+    try:
+        with open(os.path.join(radio.storage, RESTART_FILE), "w", encoding="utf-8") as f:
+            json.dump({"t": time.time(), "on_air": radio.on_air, "track": src.now_path if prog else None,
+                       "pos": prog[0] if prog else 0, "last_announce": radio.last_announce,
+                       "last_lxmf_announce": radio.last_lxmf_announce, "last_page_announce": radio.last_page_announce,
+                       "last_notify": radio.lx.last_notify if radio.lx else 0, "notify": notify,
+                       "new_identity": new_identity}, f)
+    except OSError:
+        pass
+
+
+def restart_load(radio):
+    """After a restart: the old station's announce times put back (no announce it would not have sent). The saved dict or None."""
+    path = os.path.join(radio.storage, RESTART_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        os.remove(path)
+    except (OSError, ValueError):
+        return None
+    if time.time() - d.get("t", 0) > 120:
+        return None
+    if d.get("new_identity"):
+        return d
+    radio.last_announce = d.get("last_announce", 0)
+    radio.last_lxmf_announce = d.get("last_lxmf_announce", 0)
+    radio.last_page_announce = d.get("last_page_announce", 0)
+    if radio.lx:
+        radio.lx.last_notify = d.get("last_notify", 0)
+    radio.quiet_start = True
+    if d.get("notify") and radio.lx:
+        from station_lxmf import admin_fields
+        state = "on air again" if d.get("on_air") else "off air"
+        radio.lx.send(bytes.fromhex(d["notify"]), f'"{radio.name}" restarted, {state}.', "restart notice",
+                      admin_fields(True))
+    return d
+
+
+def restart_flush(radio, wait=20):
+    """Before quitting for a restart: the LXMF reply that says so gets out first (or wait s pass)."""
+    lx = radio.lx
+    end = time.time() + wait
+    while lx and time.time() < end:
+        pending = getattr(lx.router, "pending_outbound", None) or []
+        if lx.outq.empty() and not pending:
+            break
+        time.sleep(0.5)
+
+
 def already_on(storage):
     return (f"another radio-lxst station is already running with {storage} "
             "(one station per identity folder: give the other one its own identity)")
@@ -2275,10 +2848,21 @@ def settings_path(path, base):
     return path if not path or os.path.isabs(path) else os.path.normpath(os.path.join(base, path))
 
 
+def migrate_settings(s):
+    """Settings read from a file, changed in place for this version. True if something changed."""
+    if s.get("announce_120"):
+        return False
+    s["announce_120"] = True  # 0.8: 120 min by default, the old default 60 moves once
+    if s.get("announce_every_min") == 60:
+        s["announce_every_min"] = 120
+    return True
+
+
 def load_settings_file(path):
     """GUI settings.json -> argparse defaults (station keys only) + the source of its mode."""
     with open(path, encoding="utf-8") as f:
         s = json.load(f)
+    migrate_settings(s)
     base = os.path.dirname(os.path.abspath(path))
     d, src = {}, {}
     plain = {"name": "name", "rnsconfig": "rnsconfig", "frame_ms": "frame_ms", "shuffle": "shuffle",
@@ -2347,11 +2931,13 @@ def main():
     ap.add_argument("--rnsconfig", default=None, help="Reticulum config dir")
     ap.add_argument("--frame-ms", type=int, choices=[60, 120], default=60,
                     help="120 = steadier on slow paths (max ~28 kbit/s), 60 = up to 56 kbit/s")
-    ap.add_argument("--announce-every", type=int, default=60, help=f"minutes between announces (min {ANNOUNCE_MIN_EVERY}), 0 = only at start")
+    ap.add_argument("--announce-every", type=int, default=120, help=f"minutes between announces (min {ANNOUNCE_MIN_EVERY}), 0 = only at start")
     ap.add_argument("--no-lxmf", action="store_true",
                     help="no LXMF address: no autoresponder, no subscriber messages, one announce less")
     ap.add_argument("--lxmf-every", type=int, default=3, metavar="HOURS",
                     help=f"hours between LXMF address announces (min {LXMF_MIN_EVERY_H})")
+    ap.add_argument("--page-announce-every", type=int, default=None, metavar="MIN",
+                    help="minutes between announces of the NomadNet page node (default 360, min 60)")
     ap.add_argument("--slots", type=int, default=0, help="max listeners at once (limits the upload), 0 = no limit")
     ap.add_argument("--gain", type=float, default=0.0, help="output volume in dB (-24..+12)")
     ap.add_argument("--no-limiter", action="store_true", help="disable the peak limiter")
@@ -2369,11 +2955,13 @@ def main():
     announce_on_start = True
     src = {}
     raw = {}
+    migrated = False
     if pre.settings:
         try:
             d, src, announce_on_start = load_settings_file(pre.settings)
             with open(pre.settings, encoding="utf-8") as f:
                 raw = json.load(f)
+            migrated = migrate_settings(raw)
         except (OSError, ValueError) as e:
             ap.error(f"cannot read --settings {pre.settings}: {e}")
         ap.set_defaults(**d)
@@ -2405,12 +2993,23 @@ def main():
     set_frame_ms(a.frame_ms)
     set_phone_60(not a.phone_any)
     lock = lock_station(storage)
+    if lock is None and os.environ.pop("RADIO_LXST_RESTART", None):
+        for _ in range(150):  # the old station is still closing
+            time.sleep(0.1)
+            lock = lock_station(storage)
+            if lock:
+                break
     if lock is None:
         sys.exit(already_on(storage))
 
     import station_ctl
     s = settings_from_args(a, raw, pre.settings, announce_on_start)
     st = station_ctl.Station(storage, s, os.path.abspath(pre.settings) if pre.settings else None)
+    if pre.settings and migrated:  # written once in the file, so a 60 set later stays 60
+        kv = {"announce_120": True}
+        if raw.get("announce_every_min") == s["announce_every_min"]:
+            kv["announce_every_min"] = s["announce_every_min"]
+        st.set(**kv)
 
     def log_line(line):
         print(line, flush=True)
@@ -2425,6 +3024,20 @@ def main():
                                                       RNS.LOG_NOTICE))
     radio = Radio(load_identity(a.identity), s["name"], storage=storage, lxmf_on=bool(s["lxmf_on"]))
     st.radio = radio
+    st.start_page()
+    st.start_chat()
+    radio.admin_run = lambda line, who: st.run(line, who, remote=True)
+    import station_remote
+    radio.remote = station_remote.Remote(radio, st, radio.admin_run)  # the GUI of an admin, over a Link
+    restarting = []
+
+    def restart(notify, new_identity=False):
+        radio.room_notice("rrc_restart")
+        restart_save(radio, notify, new_identity)
+        restarting.append(1)
+        st.stop_all.set()
+    st.restart_fn = restart
+    st.identity_path = os.path.abspath(a.identity)
     st.apply_output()
     ctl = station_ctl.Server(st, storage)
     try:
@@ -2432,6 +3045,15 @@ def main():
     except OSError as e:
         ctl, where = None, f"off ({e})"
     has_src = a.url or a.folder or a.input
+    back = restart_load(radio)
+    if back:
+        RNS.log("Restarted" + (" with the new identity" if back.get("new_identity") else "") + ": " +
+                ("on air again" + ("" if back.get("new_identity") else " without a new announce")
+                 if back.get("on_air") else "off air"),
+                RNS.LOG_NOTICE)
+        if back.get("track"):
+            st.resume = (back["track"], float(back.get("pos") or 0))
+        has_src = has_src and back.get("on_air")
     if has_src:
         try:
             st.go_on_air()
@@ -2459,6 +3081,9 @@ def main():
     radio.stats.save()
     if radio.monitor:
         radio.monitor.stop()
+    if radio.on_air and not restarting:
+        radio.room_notice("rrc_off_air")
+    radio.remote.close()
     radio.stop()
     if ctl:
         ctl.close()
@@ -2466,6 +3091,15 @@ def main():
     import multiprocessing
     for p in multiprocessing.active_children():
         p.kill()  # stamp workers still hashing: they ignore SIGTERM (RNS handler inherited by the fork)
+    if restarting:
+        sys.stdout.flush()
+        argv = [sys.executable] + sys.argv
+        if os.name == "nt":  # no real exec on Windows: a new process that waits for the lock
+            import subprocess
+            subprocess.Popen(argv, env=dict(os.environ, RADIO_LXST_RESTART="1"))
+            os._exit(0)
+        lock.close()
+        os.execv(sys.executable, argv)  # same PID: systemd keeps following it
 
 
 def settings_from_args(a, raw, settings_file, announce_on_start):
@@ -2482,6 +3116,9 @@ def settings_from_args(a, raw, settings_file, announce_on_start):
              lxmf_on=not a.no_lxmf, limiter_on=not a.no_limiter, phone_60=not a.phone_any, identity=os.path.abspath(a.identity),
              rnsconfig=a.rnsconfig or "", announce_on_start=bool(announce_on_start),
              loop_out=bool(a.loop_out), loop_in=bool(a.loop_in), loop_n=a.loop, loop_times=a.loop_times)
+    if a.page_announce_every is not None:
+        import station_page
+        s["page_announce_min"] = station_page.announce_min(a.page_announce_every)
     s["fade_on"] = a.fade > 0
     if a.fade > 0:
         s["fade_s"] = max(1, min(30, int(a.fade)))

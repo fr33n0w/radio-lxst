@@ -1,4 +1,5 @@
 # radio-lxst station statistics: this run and all time, kept in <storage>/stats.json (counts only, no names).
+# top_listeners.json: listening time of the listeners who sent a name, for the room's !toplisteners.
 
 import os
 import json
@@ -12,6 +13,7 @@ SAVE_EVERY = 60  # s
 COUNTS = ("listens", "listen_s", "client_listens", "phone_listens", "refused", "tracks", "air_s", "run_s",
           "lost", "status_requests", "lxmf_msgs", "subscribed", "unsubscribed", "starts")
 TOP_TRACKS = 10
+FANS_FILE = "top_listeners.json"  # {salted key: {"n": last name sent, "s": seconds listened}}
 
 
 def dur(s):
@@ -64,6 +66,11 @@ class Stats:
         self.base_bytes = b.get("bytes", 0)
         self.salt = b.get("salt") or secrets.token_hex(16)  # listeners are counted by a salted hash, never named
         self.base_unique = set(b.get("unique", []))
+        try:
+            with open(os.path.join(radio.storage, FANS_FILE), encoding="utf-8") as f:
+                self.fans = {k: v for k, v in json.load(f).items() if isinstance(v, dict)}
+        except (OSError, ValueError, AttributeError):
+            self.fans = {}
         self.s = {k: 0 for k in COUNTS}
         self.s["starts"] = 1
         self.unique = set()
@@ -93,6 +100,22 @@ class Stats:
             self.s["client_listens" if lst.client else "phone_listens"] += 1
             self.s["lost"] += lst.failed
             self.longest = max(self.longest, d)
+            name = (lst.user or "").strip()
+            if lst.identity and name:  # only who sent a name is ranked
+                e = self.fans.setdefault(self._key(lst.identity), {"n": "", "s": 0})
+                e["n"], e["s"] = name[:32], e.get("s", 0) + d
+
+    def top_listeners(self, n=3):
+        """[(name, seconds)] who listened longest, all time, the ones tuned in now counted too."""
+        r, now = self.radio, time.time()
+        with r.lock:
+            on = [l for l in r.listeners.values() if l.state == "listening" and l.identity and (l.user or "").strip()]
+        with self.lock:
+            tot = {k: [v.get("n", ""), v.get("s", 0)] for k, v in self.fans.items()}
+            for l in on:
+                e = tot.setdefault(self._key(l.identity), ["", 0])
+                e[0], e[1] = l.user.strip()[:32], e[1] + now - l.since
+        return sorted(((nm, s) for nm, s in tot.values() if nm), key=lambda x: -x[1])[:n]
 
     def track(self, name=None):
         self.inc("tracks")
@@ -142,6 +165,15 @@ class Stats:
             os.replace(tmp, self.path)
         except OSError:
             pass
+        with self.lock:
+            fans = json.dumps(self.fans)
+        path = os.path.join(self.radio.storage, FANS_FILE)
+        try:
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                f.write(fans)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
 
     def _save_loop(self):
         while True:
@@ -170,7 +202,7 @@ def rows(run, tot):
         ("Listening time", *both("listen_s", dur)),
         ("Average listen", dur(_avg(run)) if run else "-", dur(_avg(tot))),
         ("Longest listen", *both("longest_s", dur)),
-        ("radio-lxst clients", *both("client_listens")),
+        ("radio-lxst players", *both("client_listens")),
         ("Phones (Sideband, Columba...)", *both("phone_listens")),
         ("Refused (station full)", *both("refused")),
         ("Tracks played", *both("tracks")),
@@ -215,17 +247,47 @@ def lxmf_text(v):
     return "\n".join(out)
 
 
-def top_tracks(storage, n=TOP_TRACKS):
-    """[(times, last time, file name)] most played first, from played.json."""
+def played_counts(storage):
+    """{path: (last time, times played)} from played.json."""
     try:
         with open(os.path.join(storage, "played.json"), encoding="utf-8") as f:
             d = json.load(f)
     except (OSError, ValueError):
-        return []
-    out = []
+        return {}
+    out = {}
     for path, v in d.items():
         last, times = (v if isinstance(v, list) else (v, 1))[:2]
-        out.append((int(times), last, os.path.splitext(os.path.basename(path))[0]))
+        out[path] = (last, int(times))
+    return out
+
+
+TOP_BASE_FILE = "top_base.json"  # plays before the last Clear most played: {path: times}
+
+
+def clear_top(storage):
+    """Most played starts again from zero (played.json stays: the playlist uses it)."""
+    path = os.path.join(storage, TOP_BASE_FILE)
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+        json.dump({p: t for p, (_, t) in played_counts(storage).items()}, f)
+    os.replace(path + ".tmp", path)
+
+
+def _top_base(storage):
+    try:
+        with open(os.path.join(storage, TOP_BASE_FILE), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def top_tracks(storage, n=TOP_TRACKS):
+    """[(times, last time, file name)] most played first, from played.json, counted since the last clear_top."""
+    base = _top_base(storage)
+    out = []
+    for path, (last, times) in played_counts(storage).items():
+        times -= base.get(path, 0)
+        if times > 0:
+            out.append((times, last, os.path.splitext(os.path.basename(path))[0]))
     out.sort(key=lambda x: (-x[0], -x[1]))
     return out[:n]
 

@@ -15,6 +15,62 @@ KEEP = 60               # lines kept per station
 FIRST_SEND_DELAY = 3    # after our first announce: the station needs our key to trust the message
 REPLY_WAIT = 90
 ANNOUNCE_GAP = 600      # Announce button: one every 10 min at most
+ADMIN_TYPE = "radiolxst.admin"  # field the station puts in what it sends to its admins
+ADMIN_CMD_MAX = 500
+# admin dropdown, ready to send; an UPPERCASE last word is selected to be typed over
+# (every command the station takes by LXMF and from the remote window, in the order of its help)
+ADMIN_PRESETS = (
+    # help
+    "help", "help station", "help source", "help folder", "help playlist", "help output", "help master", "help page",
+    "help chat", "help replies",
+    # station
+    "status", "onair", "stop", "next", "seek M:SS", "announce", "id", "listeners", "kick N", "ban N", "banned",
+    "unban CALLID", "restart", "version", "stats", "stats clear top", "log N",
+    # source
+    "source", "folders", "source folder N", "source url URL", "source input DEVICE", "inputs", "switch",
+    # folder options
+    "shuffle on", "shuffle off", "fade on", "fade off", "fade SEC", "mix on", "mix off", "mix SEC", "trim on", "trim off",
+    "beatmix on", "beatmix off", "beatmix BEATS", "loop out on", "loop out off", "loop in on", "loop in off",
+    "loop beats N", "loop times N",
+    "jingles", "jingles on", "jingles off", "jingles every N", "jingles order name", "jingles order random",
+    "jingles folder PATH", "jingles show on", "jingles show off",
+    # playlist
+    "list", "list FROM COUNT", "find TEXT", "play TRACK", "queue TRACKS", "remove TRACKS", "clear yes",
+    "move TRACKS up", "move TRACKS down", "move TRACK to POS", "added", "unplayed TRACKS", "reshuffle",
+    "sort name", "sort bpm", "sort len", "sort plays", "sort fresh", "sort last", "sort random", "sort KEY desc",
+    "bpm TRACKS", "rescan", "confirm on", "confirm off",
+    # output
+    "volume DB", "limiter on", "limiter off", "ceiling DB", "normalize on", "normalize off", "normalize LUFS",
+    "show TEXT", "show off", "name TEXT", "slots N", "quality steady", "quality high", "phone60 on", "phone60 off",
+    "announce start on", "announce start off", "announce every MIN", "autostart on", "autostart off",
+    "lxmf on", "lxmf every HOURS", "lxmf admin on", "lxmf admin off",
+    "monitor on", "monitor off", "monitor device NAME", "monitor device default", "outputs",
+    # master out
+    "master", "master on", "master off", "master presets", "master preset NAME",
+    "master lowcut on", "master lowcut off", "master highcut on", "master highcut off",
+    "master mono on", "master mono off", "master mono HZ", "master width PERCENT",
+    "master eq on", "master eq off", "master eq PRESET", "master eq G1 G2 G3 G4 G5 G6 G7",
+    "master leveler on", "master leveler off", "master leveler target LUFS", "master leveler range DB",
+    "master leveler speed SPEED",
+    "master comp on", "master comp off", "master comp PRESET", "master comp thr DB", "master comp ratio N",
+    "master comp attack MS", "master comp release MS", "master comp makeup DB", "master comp bands N",
+    "master mb PRESET", "master mb BAND thr DB ratio N gain DB",
+    "master deess on", "master deess off", "master deess DB", "master sat on", "master sat off", "master sat DRIVE",
+    "master set KEY VALUE",
+    # NomadNet page
+    "page", "page on", "page off", "page name TEXT", "page name default", "page text TEXT", "page text clear",
+    "page colors NAME", "page stats on", "page stats off", "page top on", "page top off", "page chat on",
+    "page chat off", "page center all", "page center header", "page announce MIN", "page file on", "page file off",
+    "page auto", "page custom", "page ifaces", "page iface NAME on", "page iface NAME off", "page show",
+    # RRC chat room
+    "chat", "chat on", "chat off", "chat hub HASH", "chat hubs", "chat hub save", "chat hub forget",
+    "chat room NAME", "chat room default", "chat topic TEXT", "chat topic default", "chat lock on", "chat lock off",
+    "chat np off", "chat np track", "chat np MIN", "chat greet on", "chat greet off", "chat cmds on", "chat cmds off",
+    "chat say TEXT",
+    # replies
+    "replies", "reply KEY", "reply KEY TEXT", "reply KEY default")
+# only from the remote window, when the station allows it (never by LXMF)
+REMOTE_PRESETS = ("shutdown",)
 
 
 def subscription(rows):
@@ -105,6 +161,8 @@ class Commands:
             if s is not None and cid not in self.subs:
                 self.subs[cid] = s
         self._save_subs()
+        self.admin_path = os.path.join(storage, "admin_of.json")
+        self.admin = self._load_admin()  # {call_id: True}: stations that take our admin commands
         self.revision = 0
         self.on_change = None
         self.on_notice = None  # (call_id, text): a message that answers no command, like the on-air one
@@ -153,6 +211,35 @@ class Commands:
             os.replace(tmp, self.path)
         except OSError:
             pass
+
+    def _load_admin(self):
+        try:
+            with open(self.admin_path, encoding="utf-8") as f:
+                return {k: True for k, v in json.load(f).items() if v and len(k) == 32}
+        except Exception:
+            return {}
+
+    def _set_admin(self, call_id, on):
+        with self.lock:
+            if bool(self.admin.get(call_id)) == on:
+                return
+            if on:
+                self.admin[call_id] = True
+            else:
+                self.admin.pop(call_id, None)
+            try:
+                tmp = self.admin_path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.admin, f, indent=1)
+                os.replace(tmp, self.admin_path)
+            except OSError:
+                pass
+            self.revision += 1
+        RNS.log(f"Station {call_id}: {'admin commands on' if on else 'not admin'}", RNS.LOG_NOTICE)
+
+    def is_admin(self, call_id):
+        with self.lock:
+            return bool(self.admin.get(call_id))
 
     def _load_subs(self):
         try:
@@ -219,9 +306,10 @@ class Commands:
         self._changed()
 
     # out
-    def send(self, call_id, cmd):
-        cmd = cmd.strip().lower()
-        if cmd not in COMMANDS:
+    def send(self, call_id, cmd, admin=False):
+        """admin: any text, for the stations that told us we are admin."""
+        cmd = " ".join(cmd.split())[:ADMIN_CMD_MAX] if admin else cmd.strip().lower()
+        if not cmd or (not admin and cmd not in COMMANDS):
             raise ValueError(f"unknown command {cmd!r}")
         call_id = call_id.strip().lower()
         line = self._add(call_id, "out", cmd, "sending")
@@ -270,6 +358,14 @@ class Commands:
                 return
             text = (m.content_as_string() or "").strip()
             notice = not waiting(self.transcript(call_id))  # not the answer to a command: the on-air message
+            fields = m.fields or {}
+            ftype = fields.get(LXMF.FIELD_CUSTOM_TYPE)
+            ftype = ftype.decode("utf-8", "replace") if isinstance(ftype, bytes) else ftype
+            if ftype == ADMIN_TYPE:
+                data = fields.get(LXMF.FIELD_CUSTOM_DATA)
+                self._set_admin(call_id, bool(isinstance(data, dict) and data.get("admin")))
+            elif not notice:
+                self._set_admin(call_id, False)  # a reply without the field: not (or no longer) admin
             self._add(call_id, "in", text[:2000])
             RNS.log(f"{'Message' if notice else 'Reply'} from {call_id}: {text[:60]!r}", RNS.LOG_NOTICE)
             if notice and callable(self.on_notice):

@@ -2,6 +2,7 @@
 # radio-lxst client GUI: station list + player, same look as the server console.
 
 import os
+import re
 import sys
 import json
 import time
@@ -16,21 +17,33 @@ import RNS
 import radio_client as rc
 import client_lxmf
 import listener_stats as lstats
-from ui_common import (app_id, stop_children, set_icon, BG, LCD, LCD_DIM, LCD_BG, AMBER, RED, DIM, UI_FONT, TITLE_FONT, LCD_FONT, LCD_BIG, LOG_FONT, LCD_BOLD, hms,
+import ui_common
+# theme before the names below are taken: it applies at start
+ui_common.apply_theme(ui_common.theme_from(os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else
+                                           os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                        "client_settings.json")))
+from ui_common import (app_id, stop_children, set_icon, lcd_value, values_x, BG, EDGE, LCD, LCD_DIM, LCD_BG, AMBER, RED, DIM, UI_FONT, TITLE_FONT, LCD_FONT, LCD_BIG, LOG_FONT, LCD_BOLD, hms,
                        apply_style, volume_scale, draw_vu, draw_badge, draw_progress, LogBox, copy_text, context_menu, hash_of, update_banner, about_tab, rns_watch, rns_lost, usage_watch)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(HERE, "client_settings.json")
 # emoji on Windows; Linux often has no emoji font (empty boxes), so plain symbols there
-ICONS = ({"next": "⏭", "random": "🔀", "mute": "🔊", "unmute": "🔇", "radio": "📻"} if sys.platform == "win32" else
-         {"next": "»", "random": "⤮", "mute": "♪", "unmute": "✕", "radio": "♫"})
+ICONS = {"radio": "📻"} if sys.platform == "win32" else {"radio": "♫"}  # emoji only where a font has them
 DEFAULTS = {"call_id": "", "quality": "SHQ", "volume_db": 0.0, "buffer_s": 3.0, "device": "",
             "identity": os.path.join(HERE, "storage", "client_identity"), "rnsconfig": "", "autoplay": False,
-            "nick": "", "reconnect": True}
-BADGES = {"playing": ("PLAYING", LCD), "buffering": ("BUFFER", AMBER), "searching": ("SEARCH", AMBER),
-          "retrying": ("RETRY", AMBER),
-          "connecting": ("CONNECT", AMBER), "ringing": ("RINGING", AMBER), "failed": ("FAILED", RED),
-          "ended": ("ENDED", RED)}
+            "nick": "", "reconnect": True, "spectrum": True, "waveform": False, "chat_on": False, "chat_hub": "", "chat_room": "", "chat_nick": "",
+            "chat_hubs": [], "chat_size": ui_common.CHAT_SIZE, "forget_off": True, "forget_hours": 6}
+COLOURS = ("BG", "EDGE", "LCD", "LCD_DIM", "LCD_BG", "AMBER", "RED", "DIM")  # taken from ui_common by name
+
+
+def badges():
+    return {"playing": ("PLAYING", LCD), "buffering": ("BUFFER", AMBER), "searching": ("SEARCH", AMBER),
+            "retrying": ("RETRY", AMBER),
+            "connecting": ("CONNECT", AMBER), "ringing": ("RINGING", AMBER), "failed": ("FAILED", RED),
+            "ended": ("ENDED", RED)}
+
+
+BADGES = badges()
 
 
 def open_log(name, keep=1_000_000):
@@ -74,6 +87,7 @@ def ago(t):
 class App:
     def __init__(self, root):
         self.root = root
+        root.report_callback_exception = self._gui_error
         self.s = load_settings()
         self.logq = queue.Queue()
         self.tick = 0
@@ -82,9 +96,10 @@ class App:
         self._marked_off = None  # call ID already marked off air for the current hang up
         self.flash = ("", 0)
 
-        root.title(f"RADIO-LXST CLIENT v{rc.__version__}")
+        root.title(f"RADIO-LXST PLAYER v{rc.__version__}")
         root.configure(bg=BG)
         root.minsize(800, 600)
+        self._restore_geometry()
         apply_style(root)
 
         RNS.Reticulum(configdir=self.s["rnsconfig"] or None, loglevel=RNS.LOG_NOTICE)
@@ -101,13 +116,17 @@ class App:
         self.stamping = False
         self.cmds_go = False
         self.notices = queue.Queue()
+        self.mystats = lstats.MyStats(os.path.join(HERE, "storage"))
+        import player_rrc
+        self.chat = player_rrc.PlayerChat(self.client.identity, os.path.join(HERE, "storage"), self.s, rc.__version__)
+        self.sel_back = ()  # station list selection kept across a theme change
         threading.Thread(target=self._start_cmds, daemon=True).start()
 
+        self.s["chat_on"] = False  # the player joins a room only when Join (or Chat on RRC) is pressed
         self._build()
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self.log(f"radio-lxst client {rc.__version__} ready")
-        update_banner(root, self.status_row, rc.__version__, self.log)
-        rns_watch(root, self.status_row)
+        self.bars = (update_banner(root, self.status_row, rc.__version__, self.log), rns_watch(root, self.status_row))
         if self.s.get("autoplay") and self.s["call_id"]:
             root.after(800, lambda: self.play("autoplay"))
         self._update()
@@ -117,25 +136,51 @@ class App:
         top = tk.Frame(r, bg=BG)
         top.pack(fill="x", padx=8, pady=(8, 0))
         tk.Label(top, text="radio-lxst", bg=BG, fg=LCD, font=TITLE_FONT).pack(side="left")
-        tk.Label(top, text="  client", bg=BG, fg=DIM, font=UI_FONT).pack(side="left")
+        tk.Label(top, text="  player", bg=BG, fg=DIM, font=UI_FONT).pack(side="left")
         # our name for the stations (sent in the call); empty = Radio-LXST Client #xxxx
         self.v_nick = tk.StringVar(value=self.s.get("nick", ""))
+        self.v_theme = tk.StringVar(value=self.s.get("theme", ui_common.THEME))
+        cb = ttk.Combobox(top, textvariable=self.v_theme, values=list(ui_common.THEMES), width=14, state="readonly")
+        cb.pack(side="right")
+        cb.bind("<<ComboboxSelected>>", lambda e: self._theme_pick(self.v_theme.get()))
+        tk.Label(top, text="Theme", bg=BG, fg=DIM, font=UI_FONT).pack(side="right", padx=(12, 4))
+        self.v_spectrum = tk.BooleanVar(value=bool(self.s.get("spectrum", True)))
+        ttk.Checkbutton(top, text="Spectrum", variable=self.v_spectrum, command=self._spectrum_pick,
+                        style="Bar.TCheckbutton").pack(
+            side="right", padx=(12, 0))
+        self.v_wave = tk.BooleanVar(value=bool(self.s.get("waveform", False)))
+        self.wave = getattr(self, "wave", None) or ui_common.LiveWaveform()  # kept across a theme change
+        ttk.Checkbutton(top, text="Waveform", variable=self.v_wave, command=self._wave_pick,
+                        style="Bar.TCheckbutton").pack(side="right", padx=(12, 0))
+        self.v_effects = tk.BooleanVar(value=bool(self.s.get("effects", True)))
+        ui_common.EFFECTS = self.v_effects.get()
+        ttk.Checkbutton(top, text="Effects", variable=self.v_effects, command=self._effects_pick,
+                        style="Bar.TCheckbutton").pack(side="right")
         ttk.Entry(top, textvariable=self.v_nick, width=22).pack(side="right")
         tk.Label(top, text="Your name", bg=BG, fg=DIM, font=UI_FONT).pack(side="right", padx=(0, 4))
 
-        lcd_wrap = tk.Frame(r, bg="#4b4b5c", padx=2, pady=2)
+        lcd_wrap = tk.Frame(r, bg=EDGE, padx=2, pady=2)
         lcd_wrap.pack(fill="x", padx=8, pady=6)
-        self.lcd = tk.Canvas(lcd_wrap, height=130, bg="#050805", highlightthickness=0)
+        self.lcd = tk.Canvas(lcd_wrap, height=self._lcd_h(), bg=LCD_BG, highlightthickness=0)
+        self.lcd.wide = True  # badge and VU fill their columns
         self.lcd.pack(fill="x")
 
         # transport row, volume on the right like a player
         bar = tk.Frame(r, bg=BG)
         bar.pack(fill="x", padx=8)
-        for text, style, cmd in (("▶  Play", "Air", lambda: self.play("Play button")), ("■  Stop", "Stop", self.stop),
-                                 (ICONS["next"] + "  Next", "Next", lambda: self.next_station(False)),
-                                 (ICONS["random"] + "  Random", "Next", lambda: self.next_station(True)),
-                                 (ICONS["mute"] + "  Mute", "Mute", self.toggle_mute), ("⟳  Restart", "Restart", self.restart)):
-            b = ttk.Button(bar, text=text, style=f"{style}.TButton", width=10, padding=(4, 3), command=cmd)
+        # icons drawn in each button's text colour (rebuilt with the theme)
+        self.icons = ui_common.button_icons((("play", "Air"), ("stop", "Stop"), ("next", "Next"), ("random", "Next"),
+                                             ("mute", "Mute"), ("unmute", "Mute"), ("restart", "Restart")))
+        muted = getattr(self.client.player, "muted", False)
+        for text, icon, style, cmd in (("Play", "play", "Air", lambda: self.play("Play button")),
+                                       ("Stop", "stop", "Stop", self.stop),
+                                       ("Next", "next", "Next", lambda: self.next_station(False)),
+                                       ("Random", "random", "Next", lambda: self.next_station(True)),
+                                       ("Unmute" if muted else "Mute", "unmute" if muted else "mute", "Mute",
+                                        self.toggle_mute),
+                                       ("Restart", "restart", "Restart", self.restart)):
+            b = ttk.Button(bar, text=" " + text, image=self.icons[icon], compound="left", style=f"{style}.TButton",
+                           width=8, padding=(6, 3), command=cmd)
             b.pack(side="left", padx=(0, 4))
             if style == "Mute":
                 self.b_mute = b
@@ -149,7 +194,7 @@ class App:
         vbox.pack(side="right", padx=4, fill="both", expand=True)
         vs = volume_scale(vbox, self.v_vol, length=60)
         vbox.configure(height=vs.winfo_reqheight())
-        tk.Label(bar, text="VOLUME", bg=BG, fg=DIM, font=UI_FONT).pack(side="right", padx=(4, 0))
+        vol_txt = tk.Label(vbox, text="VOLUME", bg=BG, fg=DIM, font=UI_FONT)
 
         mix = tk.Frame(r, bg=BG)
         mix.pack(fill="x", padx=8, pady=(8, 0))
@@ -158,38 +203,46 @@ class App:
         e = ttk.Entry(mix, textvariable=self.v_call, width=34)
         e.pack(side="left", padx=4)
         e.bind("<Return>", lambda ev: self.play("Enter"))
-        self.v_quality = tk.StringVar(value=self.s["quality"])
-        ttk.Combobox(mix, textvariable=self.v_quality, values=list(rc.PROFILES), width=5,
-                     state="readonly").pack(side="left", padx=4)
         ttk.Button(mix, text="Save station", width=12, command=self._save_call).pack(side="left", padx=4)
+        tk.Label(mix, text="AUDIO QUALITY", bg=BG, fg=DIM, font=UI_FONT).pack(side="left", padx=(8, 0))
+        self.v_quality = tk.StringVar(value=self.s["quality"] if self.s["quality"] in rc.PROFILES else "SHQ")
+        ttk.Combobox(mix, textvariable=self.v_quality, values=list(rc.PROFILES), width=7,
+                     state="readonly").pack(side="left", padx=4)
         tk.Label(mix, text="buffer", bg=BG, fg=DIM, font=UI_FONT).pack(side="left", padx=(8, 0))
         self.v_buf = tk.StringVar(value=str(self.s["buffer_s"]))
         ttk.Spinbox(mix, from_=0.5, to=10, increment=0.5, width=4, textvariable=self.v_buf).pack(side="left", padx=4)
         tk.Label(mix, text="s", bg=BG, fg=DIM, font=UI_FONT).pack(side="left")
         tk.Label(mix, text="AUDIO OUT:", bg=BG, fg=DIM, font=UI_FONT).pack(side="left", padx=(12, 0))
         self.v_dev = tk.StringVar(value=self.s["device"] or "default")
-        out = ttk.Combobox(mix, textvariable=self.v_dev, values=self._devices(), width=26, state="readonly")
+        out = ttk.Combobox(mix, textvariable=self.v_dev, values=self._devices(), width=16, state="readonly")
         out.pack(side="left", padx=4, fill="x", expand=True)
 
         def fit_vol(_ev=None):
-            vs.place(relx=1, rely=0.5, anchor="e", width=max(60, min(out.winfo_width(), vbox.winfo_width())))
+            # label right beside the slider, not at the far left of the free space
+            w = max(60, min(out.winfo_width(), vbox.winfo_width() - vol_txt.winfo_reqwidth() - 6))
+            vs.place(relx=1, rely=0.5, anchor="e", width=w)
+            vol_txt.place(relx=1, x=-w - 6, rely=0.5, anchor="e")
         out.bind("<Configure>", fit_vol, add="+")
         vbox.bind("<Configure>", fit_vol, add="+")
         for v in (self.v_vol, self.v_buf, self.v_dev, self.v_quality, self.v_call, self.v_nick):
             v.trace_add("write", lambda *a: self._changed())
-        self.v_quality.trace_add("write", lambda *a: self.client.set_profile(rc.PROFILES.get(self.v_quality.get(), 0x60)))
+        self.v_quality.trace_add("write", lambda *a: self.client.set_quality(self.v_quality.get()))
+        self.client.set_quality(self.v_quality.get())
         self._changed()
 
         nb = ttk.Notebook(r)
+        self.nb = nb
         nb.pack(fill="both", expand=True, padx=8, pady=8)
         nb.add(self._tab_stations(nb), text="Stations")
-        nb.add(self._tab_commands(nb), text="Commands")
+        nb.add(self._tab_chat(nb), text="RRC Chat")
+        self.cmd_tab = self._tab_commands(nb)
+        nb.add(self.cmd_tab, text="LXMF Commands")
         nb.add(self._tab_mystats(nb), text="My stats")
-        nb.bind("<<NotebookTabChanged>>", lambda ev: nb.index("current") == 1 and self._cmd_pick_current())
+        nb.bind("<<NotebookTabChanged>>", lambda ev: nb.select() == str(self.cmd_tab) and self._cmd_pick_current())
         f = ttk.Frame(nb, padding=4)
         self.logbox = LogBox(f)
         nb.add(f, text="Log")
-        nb.add(about_tab(nb, "radio-lxst client", rc.__version__, "client"), text="About")
+        nb.add(about_tab(nb, "radio-lxst player", rc.__version__, "client"), text="About")
 
         # usage in its own label beside status, as in the station
         self.status_row = tk.Frame(r, bg=BG)
@@ -197,7 +250,11 @@ class App:
         self.usage = tk.Label(self.status_row, text="", bg=BG, fg=DIM, font=UI_FONT)
         self.usage.pack(side="right")
         self.status = tk.Label(self.status_row, text="", bg=BG, fg=DIM, font=UI_FONT, anchor="w", cursor="hand2")
-        self.status.pack(side="left", fill="x", expand=True)
+        self.status.pack(side="left")
+        # our LXMF address: the one a station adds with Set admin
+        self.status_lx = tk.Label(self.status_row, text="", bg=BG, fg=DIM, font=UI_FONT, anchor="w", cursor="hand2")
+        self.status_lx.pack(side="left", fill="x", expand=True, padx=(12, 0))
+        self.status_lx.bind("<Button-1>", lambda ev: self.cmds and self.copied("LXMF address", self.cmds.address))
         usage_watch(r.winfo_toplevel(), self.usage)
         self.status.bind("<Button-1>", lambda ev: self.copied("client ID", self.client.identity.hash.hex()))
         # click on the CALL ID line of the display copies it
@@ -207,19 +264,24 @@ class App:
     def _tab_stations(self, nb):
         f = ttk.Frame(nb, padding=6)
         cols = ("fav", "name", "air", "sub", "lst", "q", "rx", "kbps", "np", "cid", "hops", "ver", "heard")
-        self.tree = ttk.Treeview(f, columns=cols, show="headings", height=8)
+        box, self.tree = ui_common.tree_box(f, columns=cols, show="headings", height=8)
+        # thin line under the favourites
+        self.fav_line = tk.Frame(self.tree, height=1, bg=DIM)
+        self.tree.on_scroll = self._place_fav_line
         for c, t, w in (("fav", "★", 26), ("name", "Station", 160), ("air", "", 34), ("sub", "Sub", 36), ("lst", "Listeners", 75),
                         ("q", "Quality", 55), ("rx", "Receiving", 120), ("kbps", "kbit/s", 50),
                         ("np", "Now playing", 95), ("cid", "Call ID", 255), ("hops", "Hops", 40), ("ver", "Version", 55),
                         ("heard", "Heard", 54)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="center" if c == "fav" else "e" if c in ("lst", "hops", "kbps")
-                             else "w", stretch=c != "fav")
-        self.tree.pack(fill="both", expand=True)
+                             else "w")
+        box.pack(fill="both", expand=True)
         self.tree.bind("<Double-Button-1>", self._tune_clicked)
         self.tree.bind("<Button-1>", self._star_clicked, add="+")
         self.tree.bind("<Button-3>", self._station_menu)
         self.tree.bind("<Control-c>", lambda ev: self._copy_selected())
+        ui_common.keep_columns(self.tree, self.s, "stations_fit", self._changed,
+                               cap={"np": 260})  # after the bindings above
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(6, 0))
         ttk.Button(row, text="Listen", command=lambda: self._tune_selected("Listen button")).pack(side="left")
@@ -234,7 +296,221 @@ class App:
             side="right", padx=(0, 10))
         self.v_reconnect.trace_add("write", lambda *a: self._changed())
         self.client.reconnect = self.v_reconnect.get()
+        # stations off air for hours leave the list: no more status and path requests for them
+        row2 = ttk.Frame(f)  # before fg: a frame made earlier would hide it; packed only while fg is in it
+        fg = ttk.Frame(f)
+        ttk.Label(fg, text="hours").pack(side="right", padx=(4, 0))
+        self.v_forget_h = tk.StringVar(value=str(self.s.get("forget_hours", 6)))
+        ttk.Spinbox(fg, from_=1, to=72, width=3, textvariable=self.v_forget_h).pack(side="right")
+        self.v_forget = tk.BooleanVar(value=bool(self.s.get("forget_off", True)))
+        ttk.Checkbutton(fg, text="Forget stations off air for more than", variable=self.v_forget).pack(side="right")
+        for v in (self.v_forget, self.v_forget_h):
+            v.trace_add("write", lambda *a: self._changed())
+
+        def place_forget_row(_ev=None):
+            # same row as the buttons when it fits, a row of its own in a narrow window
+            inline = fg.winfo_manager() and fg.pack_info().get("in") == row
+            need = row.winfo_reqwidth() + (0 if inline else fg.winfo_reqwidth() + 10)
+            fits = need <= f.winfo_width() - 4
+            if fits and not inline:
+                fg.pack(in_=row, side="right", padx=(0, 10))
+                row2.pack_forget()  # empty it would keep its old height: a blank row under the buttons
+            elif not fits and (inline or not fg.winfo_manager()):
+                row2.pack(fill="x", after=row)
+                fg.pack(in_=row2, side="right", pady=(4, 0))
+
+        fg.pack(in_=row, side="right", padx=(0, 10))
+        f.bind("<Configure>", place_forget_row, add="+")
         return f
+
+    def _forget_hours(self):
+        try:
+            return max(1, min(72, int(float(self.v_forget_h.get()))))
+        except (ValueError, tk.TclError):
+            return int(self.s.get("forget_hours", 6))
+
+    def _forget_off(self):
+        if not self.s.get("forget_off", True) or self.cmds is None:
+            return  # subscriptions not known yet: they must not go
+        h = int(self.s.get("forget_hours", 6))
+        keep = {cid for cid in list(self.dir.stations) if self.cmds and self.cmds.subscribed(cid)}
+        keep |= self._playing_cid()
+        gone = self.dir.forget_off(h, keep)
+        if gone:
+            self.log(f"Forgot {len(gone)} station(s) off air for more than {h} h: {', '.join(gone)}")
+
+    def _tab_chat(self, nb):
+        """RRC Chat: the player as a peer in a room (the station's, offered with Join, or any other)."""
+        import station_rrc as sr
+        f = ttk.Frame(nb, padding=6)
+        s = self.s
+        self.v_ch_on = tk.BooleanVar(value=bool(s.get("chat_on")))
+        self.v_ch_hub = tk.StringVar(value=s.get("chat_hub") or "")
+        self.v_ch_room = tk.StringVar(value=s.get("chat_room") or "")
+        self.v_ch_nick = tk.StringVar(value=s.get("chat_nick") or s.get("nick") or "")
+
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        ttk.Checkbutton(row, text="Chat on RRC", variable=self.v_ch_on).pack(side="left")
+        self.ch_state = ttk.Label(row, text="", style="Dim.TLabel")
+        self.ch_state.pack(side="left", padx=10)
+        self.v_ch_font = tk.StringVar(value=str(s.get("chat_size") or ui_common.CHAT_SIZE))
+        ttk.Combobox(row, textvariable=self.v_ch_font, values=[str(n) for n in range(8, 21)], width=3,
+                     state="readonly").pack(side="right")
+        ttk.Label(row, text="Text size").pack(side="right", padx=(0, 6))
+        self.v_ch_font.trace_add("write", lambda *a: self._chat_font())
+
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="Hub").pack(side="left")
+        self.ch_hub_cb = ttk.Combobox(row, textvariable=self.v_ch_hub, width=46, postcommand=self._chat_hub_list)
+        self.ch_hub_cb.pack(side="left", padx=(6, 0))
+        self.ch_hub_cb.bind("<<ComboboxSelected>>", lambda e: self.v_ch_hub.set(sr.hub_hash(self.v_ch_hub.get())))
+        ttk.Button(row, text="Save", command=self._chat_hub_save).pack(side="left", padx=(6, 0))
+        ttk.Button(row, text="Forget", command=self._chat_hub_forget).pack(side="left", padx=(4, 0))
+        ttk.Label(row, text="Room  #").pack(side="left", padx=(12, 0))
+        ttk.Entry(row, textvariable=self.v_ch_room, width=18).pack(side="left")
+        ttk.Label(row, text="Nick").pack(side="left", padx=(12, 4))
+        ttk.Entry(row, textvariable=self.v_ch_nick, width=18).pack(side="left")
+        ttk.Label(row, text="empty = Your name", style="Dim.TLabel").pack(side="left", padx=4)
+
+        # the station on now has a room: offered here, joined only with the button
+        self.ch_offer = ttk.Frame(f)
+        self.ch_offer_lbl = ttk.Label(self.ch_offer, text="")
+        self.ch_offer_lbl.pack(side="left")
+        ttk.Button(self.ch_offer, text="Join", command=self._chat_join_station).pack(side="left", padx=(10, 0))
+        self.ch_offer_at = None
+
+        self._chat_font()
+        self.ch_view = ui_common.ChatView(f, self._chat_menu)
+        self.ch_box = self.ch_view.box
+        self.ch_box.pack(fill="both", expand=True, pady=(6, 0))
+        self.ch_text = self.ch_view.text
+
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(4, 0))
+        self.v_ch_say = tk.StringVar()
+        entry = ttk.Entry(row, textvariable=self.v_ch_say)
+        entry.pack(side="left", fill="x", expand=True)
+        entry.bind("<Return>", lambda e: self._chat_send())
+        ttk.Button(row, text="Send", command=self._chat_send).pack(side="left", padx=(6, 0))
+
+        self.ch_shown = 0  # last line seq on screen (0 after a theme change: the lines come back)
+        self._ch_job = None
+        self.v_ch_on.trace_add("write", lambda *a: self._chat_changed())
+        for v in (self.v_ch_hub, self.v_ch_room, self.v_ch_nick):  # typed: taken once the typing stops
+            v.trace_add("write", lambda *a: self._chat_typed())
+        # the nick follows Your name until it is changed here
+        self.v_nick.trace_add("write", lambda *a: not self.s.get("chat_nick") and self.v_ch_nick.set(self.v_nick.get()))
+        return f
+
+    def _chat_font(self):
+        """Chat text: the log font (follows the theme) at the size chosen, saved in the settings."""
+        from tkinter import font as tkfont
+        size = int(self.v_ch_font.get())
+        base = tkfont.nametofont(ui_common.LOG_FONT).actual()
+        try:
+            # kept: a named font is deleted with its Python object, then size changes reach nothing
+            self._ch_font = tkfont.Font(self.root, name="RadioChat", family=base["family"], size=size,
+                                        weight=base["weight"], exists=False)
+        except tk.TclError:
+            tkfont.nametofont("RadioChat").configure(family=base["family"], size=size, weight=base["weight"])
+        if self.s.get("chat_size") != size:
+            self.s["chat_size"] = size
+            self._changed()
+
+    def _chat_typed(self):
+        if self._ch_job:
+            self.root.after_cancel(self._ch_job)
+        self._ch_job = self.root.after(1200, self._chat_changed)
+
+    def _chat_changed(self, now=False):
+        import station_rrc as sr
+        if self._ch_job:
+            self.root.after_cancel(self._ch_job)
+        self._ch_job = None
+        nick = self.v_ch_nick.get().strip()[:32]
+        self.s.update(chat_on=self.v_ch_on.get(), chat_hub=sr.hub_hash(self.v_ch_hub.get()),
+                      chat_room=sr.norm_room(self.v_ch_room.get()),
+                      chat_nick="" if nick in ("", self.v_nick.get().strip()) else nick)
+        self._changed()  # saves the settings file
+        self.chat.apply(now)
+
+    def _chat_join_station(self):
+        off = self.ch_offer_at
+        if not off:
+            return
+        self.v_ch_hub.set(off[0])
+        self.v_ch_room.set(off[1])
+        self.v_ch_on.set(True)  # its trace applies it now
+        self._chat_changed(now=True)  # also when it was already set and waiting to try again
+        self.log(f"RRC chat: joining #{off[1]} on the hub {off[0]}")
+
+    def _chat_hub_list(self):
+        self.ch_hub_cb["values"] = self.chat.hub_choices()
+
+    def _chat_hub_save(self):
+        import station_rrc as sr
+        h = sr.hub_hash(self.v_ch_hub.get())
+        if not h:
+            return self.log("Type or pick a hub address first (32 hex)")
+        ch = self.chat
+        name = (ch.hub_name if ch.want and ch.want[0] == h else "") or ch.heard.get(h, {}).get("name", "")
+        hubs = [x for x in self.s.get("chat_hubs") or [] if sr.hub_hash(x.get("hash") if isinstance(x, dict) else x) != h]
+        self.s["chat_hubs"] = [{"hash": h, "name": name}] + hubs
+        self._changed()
+        self.log(f"Hub {h} saved in the list" + (f" ({name})" if name else ""))
+
+    def _chat_hub_forget(self):
+        import station_rrc as sr
+        h = sr.hub_hash(self.v_ch_hub.get())
+        before = self.s.get("chat_hubs") or []
+        self.s["chat_hubs"] = [x for x in before if sr.hub_hash(x.get("hash") if isinstance(x, dict) else x) != h]
+        if len(self.s["chat_hubs"]) != len(before):
+            self._changed()
+            self.log(f"Hub {h} taken out of the saved list")
+
+    def _chat_send(self):
+        text = self.v_ch_say.get().strip()
+        if not text:
+            return
+        if not self.chat.joined:
+            return self.log("Not in a chat room now: " + self.chat.status_text())
+        self.v_ch_say.set("")
+        self.ch_view.to_end()  # your own line is always shown
+        threading.Thread(target=self.chat.say, args=(text,), daemon=True).start()  # sends wait their gap: not in Tk
+
+    def _chat_menu(self, ev):
+        try:
+            sel = self.ch_text.get("sel.first", "sel.last")
+        except tk.TclError:
+            sel = ""
+        context_menu(self.root, ev, [("Copy", lambda: copy_text(self.root, sel) if sel else None),
+                                     ("Clear the window", self._chat_clear)])
+
+    def _chat_clear(self):
+        self.ch_view.clear()
+
+    def _chat_refresh(self, snap):
+        ch = self.chat
+        self.ch_state.configure(text=ch.status_text())
+        # the station's room, while it is not the one we are in
+        off = snap.get("chat") if snap["state"] == "playing" else None
+        off = off if off and not (ch.want == off and ch.joined) else None
+        if off != self.ch_offer_at:
+            self.ch_offer_at = off
+            if off:
+                hub = ch.heard.get(off[0], {}).get("name", "")
+                self.ch_offer_lbl.configure(text=f"{snap['name'] or 'This station'} chats in #{off[1]} on the hub "
+                                                 f"{off[0]}" + (f" ({hub})" if hub else ""))
+                self.ch_offer.pack(fill="x", pady=(6, 0), before=self.ch_box)
+            else:
+                self.ch_offer.pack_forget()
+        self.ch_view.set_members(ch.members, ch.joined)
+        new = ch.since(self.ch_shown)
+        if new:
+            self.ch_view.add(new)
+            self.ch_shown = new[-1][0]
 
     def _tab_commands(self, nb):
         # station autoresponder commands over LXMF, no free text
@@ -254,9 +530,24 @@ class App:
             b.pack(side="left", padx=(0, 4))
             self.cmd_btns.append(b)
         self.cmd_btns_on = False
-        ttk.Button(btns, text="Clear", command=self._clear_cmds).pack(side="right")
+        self.b_ann = ttk.Button(btns, text="Announce", command=self._announce, state="disabled")
+        self.b_ann.pack(side="right")
+        ttk.Button(btns, text="Clear", command=self._clear_cmds).pack(side="right", padx=(0, 4))
+        # admin row at the bottom: only for the stations that told us we are admin
+        self.cmd_admin = ttk.Frame(f)
+        tk.Label(self.cmd_admin, text="Admin", bg=BG, fg=AMBER, font=UI_FONT).pack(side="left")
+        self.v_admin_cmd = tk.StringVar()
+        e = ttk.Entry(self.cmd_admin, textvariable=self.v_admin_cmd)
+        e.pack(side="left", padx=(6, 2), fill="x", expand=True)
+        e.bind("<Return>", lambda ev: self._send_admin())
+        e.bind("<Down>", lambda ev: self.admin_drop.show())
+        self.admin_entry = e
+        ttk.Button(self.cmd_admin, text="Commands ▾", command=lambda: self.admin_drop.toggle()).pack(side="left", padx=(0, 4))
+        ttk.Button(self.cmd_admin, text="Send", command=self._send_admin).pack(side="left")
+        self.cmd_admin_on = False
         wrap = ttk.Frame(f)
         wrap.pack(fill="both", expand=True)
+        self.cmd_wrap = wrap
         self.cmd_text = tk.Text(wrap, bg=LCD_BG, fg=LCD, font=LOG_FONT, relief="flat", wrap="word", height=8)
         sb = ttk.Scrollbar(wrap, command=self.cmd_text.yview)
         self.cmd_text.configure(yscrollcommand=sb.set, state="disabled")
@@ -265,15 +556,10 @@ class App:
         self.cmd_text.tag_configure("out", foreground=AMBER)
         self.cmd_text.tag_configure("dim", foreground=DIM)
         self.cmd_text.tag_configure("bad", foreground=RED)
-        arow = ttk.Frame(f)
-        arow.pack(fill="x", pady=(4, 0))
-        self.b_ann = ttk.Button(arow, text="Announce", command=self._announce, state="disabled")
-        self.b_ann.pack(side="right")
-        self.cmd_addr = tk.Label(arow, text="", bg=BG, fg=DIM, font=UI_FONT, anchor="w", cursor="hand2")
-        self.cmd_addr.pack(side="left", fill="x", expand=True)
+        # admin presets: a list over the whole reply box, not a popdown mixed with the replies
+        self.admin_drop = ui_common.CommandList(wrap, e, self.v_admin_cmd, client_lxmf.ADMIN_PRESETS)
         self.cmd_sub = tk.Label(btns, text="", bg=BG, fg=DIM, font=UI_FONT)
         self.cmd_sub.pack(side="right", padx=8)
-        self.cmd_addr.bind("<Button-1>", lambda ev: self.cmds and self.copied("LXMF address", self.cmds.address))
         self.cmd_shown = None
         self.cmd_ids = {}
         return f
@@ -344,6 +630,16 @@ class App:
         self.cmds.set_name(self.client.listener_name)
         self.cmds.send(cid, cmd)
 
+    def _send_admin(self, cmd=None):
+        cid = self._cmd_station()
+        line = cmd or self.v_admin_cmd.get().strip()
+        if not (self.cmds and len(cid) == 32 and line and self.cmds.is_admin(cid)):
+            return
+        self.cmds.set_name(self.client.listener_name)
+        self.cmds.send(cid, line, admin=True)
+        if not cmd:
+            self.v_admin_cmd.set("")
+
     def _clear_cmds(self):
         cid = self._cmd_station()
         if self.cmds and cid:
@@ -377,6 +673,14 @@ class App:
                 t.insert("end", r["text"] + "\n\n")
         t.see("end")
         t.configure(state="disabled")
+        admin = bool(cid) and self.cmds.is_admin(cid)
+        if admin != self.cmd_admin_on:
+            self.cmd_admin_on = admin
+            if admin:
+                self.cmd_admin.pack(side="bottom", fill="x", pady=(4, 0), before=self.cmd_wrap)
+            else:
+                self.admin_drop.frame.place_forget()
+                self.cmd_admin.pack_forget()
         sub = self.cmds.subscribed(cid) if cid else None
         # what the station said to our last subscribe/unsubscribe
         self.cmd_sub.configure(text={True: "✓ Subscribed", False: "Not subscribed"}.get(sub, ""),
@@ -415,6 +719,56 @@ class App:
             self.dir.save()
             self.dir_dirty = True
             self.log(f"{st.name or cid} {'added to' if st.fav else 'removed from'} favourites")
+
+    def _fill_stations(self, snap):
+        playing = snap["call_id"] if snap["state"] == "playing" else None
+        subbed = (lambda cid: self.cmds.subscribed(cid)) if self.cmds else (lambda cid: False)
+        # fixed order: favourites, subscribed, the others, each by name (on/off air moves nothing)
+        order = sorted(list(self.dir.stations.values()),
+                       key=lambda s: (not s.fav, not s.fav and not subbed(s.call_id), (s.name or "?").casefold(),
+                                      s.call_id))
+        self._fav_last = next((s.call_id for s in reversed(order) if s.fav), None)
+        self._fav_next = next((s.call_id for s in order if not s.fav), None)
+        keep = set()
+        for st in order:
+            hops = st.hops
+            me = st.call_id == playing  # what we get only on the station we listen to
+            rx = ", ".join(x for x in (snap["q"].replace("Audio, ", ""),
+                                        f"{snap['ms']} ms" if snap["ms"] else "") if x) if me else ""
+            vals = ("★" if st.fav else "☆", st.name or "?", "ON" if st.on_air else "off",
+                    "✓" if subbed(st.call_id) else "", st.listeners_text, st.quality, rx,
+                    f"{snap['kbps']:.1f}" if me else "", st.now_playing, st.call_id,
+                    hops if hops is not None else "", st.version, ago(st.heard))
+            # updated in place: scroll position and selection stay
+            if self.tree.exists(st.call_id):
+                if tuple(str(x) for x in self.tree.item(st.call_id, "values")) != tuple(str(x) for x in vals):
+                    self.tree.item(st.call_id, values=vals)
+            else:
+                self.tree.insert("", "end", iid=st.call_id, values=vals)
+            if self.tree.index(st.call_id) != len(keep):
+                self.tree.move(st.call_id, "", len(keep))
+            keep.add(st.call_id)
+        old = [i for i in self.tree.get_children() if i not in keep]
+        if old:
+            self.tree.delete(*old)
+        for cid in self.sel_back:
+            if self.tree.exists(cid):
+                self.tree.selection_add(cid)
+        self.sel_back = ()
+        self._place_fav_line()
+
+    def _place_fav_line(self):
+        # on the edge between the last favourite and the next row, only when both are visible
+        a, b = getattr(self, "_fav_last", None), getattr(self, "_fav_next", None)
+        try:
+            ba = self.tree.bbox(a) if a and self.tree.exists(a) else ""
+            bb = self.tree.bbox(b) if b and self.tree.exists(b) else ""
+        except tk.TclError:
+            return
+        if ba and bb:
+            self.fav_line.place(x=0, y=bb[1] - 1, relwidth=1, height=1)
+        else:
+            self.fav_line.place_forget()
 
     def _star_clicked(self, ev):
         # one click on the star column: favourite on/off
@@ -481,7 +835,8 @@ class App:
         # quick pause: the call stays up, only the audio out goes silent
         p = self.client.player
         p.muted = not p.muted
-        self.b_mute.configure(text=ICONS["unmute"] + "  Unmute" if p.muted else ICONS["mute"] + "  Mute")
+        self.b_mute.configure(text=" Unmute" if p.muted else " Mute",
+                              image=self.icons["unmute" if p.muted else "mute"])
         self.log("Muted" if p.muted else "Unmuted")
 
     def _tune_selected(self, why=""):
@@ -499,7 +854,6 @@ class App:
             self.play("double click")
 
     def _tab_mystats(self, nb):
-        self.mystats = lstats.MyStats(os.path.join(HERE, "storage"))
         f = ttk.Frame(nb, padding=6)
         self.ms_tree = ttk.Treeview(f, columns=("what", "today", "all"), show="headings", height=8)
         for c, t, w, a in (("what", "", 150, "w"), ("today", "Today", 100, "e"), ("all", "All time", 190, "e")):
@@ -510,6 +864,8 @@ class App:
         for c, t, w, a in (("n", "Listens", 55, "e"), ("time", "Time", 75, "e"), ("name", "Most listened", 200, "w")):
             self.ms_top.heading(c, text=t)
             self.ms_top.column(c, width=w, anchor=a, stretch=c == "name")
+        ui_common.keep_columns(self.ms_tree, self.s, "mystats", self._changed, "what")
+        ui_common.keep_columns(self.ms_top, self.s, "mytop", self._changed, "name")
         self.ms_top.pack(side="left", fill="both", expand=True, padx=(8, 0))
         self.ms_shown = {}
         return f
@@ -553,6 +909,46 @@ class App:
         except ValueError:
             return 3.0
 
+    def _theme_pick(self, name):
+        self.s["theme"] = name
+        self._changed()  # saves the settings file
+        if name != ui_common.THEME:
+            self.root.after_idle(self._retheme, name)  # not inside the combobox's own event
+
+    def _retheme(self, name):
+        """New colours and fonts without a restart: the widgets are made again, the call and RNS go on."""
+        global BADGES
+        ui_common.apply_theme(name)
+        g = globals()
+        for k in COLOURS:
+            g[k] = getattr(ui_common, k)
+        BADGES = badges()
+        tab, sel = self.nb.index("current"), self.tree.selection()
+        cmd_st, admin = self.v_cmd_st.get(), self.v_admin_cmd.get()
+        log = self.logbox.text.get("1.0", "end-1c")
+        shown = [b for b in self.bars if b.winfo_ismapped()]
+        for b in self.bars:
+            b.pack_forget()
+        for w in self.root.winfo_children():
+            if w not in self.bars and not isinstance(w, tk.Menu):
+                w.destroy()
+        apply_style(self.root)
+        self.root.configure(bg=BG)
+        self._build()
+        self.bars[0].configure(bg=ui_common.PANEL, fg=AMBER)
+        for b in self.bars:
+            b.before = self.status_row
+        for b in shown:
+            b.pack(fill="x", padx=8, pady=(0, 4), before=self.status_row)
+        self.nb.select(tab)
+        self.v_cmd_st.set(cmd_st)
+        self.v_admin_cmd.set(admin)
+        if log:
+            self.logbox.add(log)
+        self.sel_back = sel
+        self.dir_dirty = True
+        self.log(f"Theme {name}")
+
     def _changed(self):
         g = round(float(self.v_vol.get()) * 2) / 2
         self.client.player.volume_db = g
@@ -563,6 +959,8 @@ class App:
                        "nick": self.v_nick.get().strip()[:32]})
         if hasattr(self, "v_reconnect"):
             self.s["reconnect"] = self.client.reconnect = self.v_reconnect.get()
+        if hasattr(self, "v_forget"):
+            self.s["forget_off"], self.s["forget_hours"] = self.v_forget.get(), self._forget_hours()
         self.client.set_nick(self.s["nick"])
         try:
             with open(SETTINGS, "w", encoding="utf-8") as f:
@@ -582,10 +980,41 @@ class App:
     def log(self, msg):
         self.logq.put(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
+    def _restore_geometry(self):
+        # last size and place; first start wide enough for the station list
+        r, g = self.root, self.s.get("geometry") or ""
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        m = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", g)
+        if m:
+            w, h, x, y = (int(v) for v in m.groups())
+            w, h = min(max(w, 800), sw), min(max(h, 600), sh)
+            # the place only if the window is still on the screen (a monitor may be gone)
+            on = -w + 120 < x < sw - 120 and 0 <= y < sh - 80
+            r.geometry(f"{w}x{h}+{x}+{y}" if on else f"{w}x{h}")
+        else:
+            r.geometry(f"{min(1250, int(sw * 0.9))}x{min(680, int(sh * 0.9))}")
+        if self.s.get("zoomed"):
+            try:
+                r.state("zoomed")
+            except tk.TclError:
+                r.attributes("-zoomed", True)  # Linux
+
+    def _save_geometry(self):
+        r = self.root
+        try:
+            zoomed = r.state() == "zoomed" or bool(r.attributes("-zoomed"))
+        except tk.TclError:
+            zoomed = r.state() == "zoomed"
+        self.s["zoomed"] = zoomed
+        if not zoomed and r.state() == "normal":
+            self.s["geometry"] = r.geometry()
+
     def quit(self):
+        self._save_geometry()
         self._changed()
         self.mystats.save()
         try:
+            self.chat.stop()  # leaves the room
             self.client.hangup()
         except Exception:
             pass
@@ -605,15 +1034,53 @@ class App:
         self.quit()
 
     # refresh
+    def _gui_error(self, exc, val, tb):
+        # under pythonw nobody sees a traceback: Log tab and client.log, once per distinct error
+        import traceback
+        text = "".join(traceback.format_exception(exc, val, tb)).rstrip()
+        seen = self.__dict__.setdefault("_errors_seen", set())
+        if text in seen:
+            return
+        seen.add(text)
+        for ln in text.splitlines():
+            self._logline(f"[{time.strftime('%H:%M:%S')}] [Error]    GUI {ln}")
+
+    def _log_drops(self, s):
+        """Buffer drops, sound card gaps, full buffer: in the Log when they grow (every ~6 s), not on the display."""
+        now = (s["underruns"], s["card_gaps"], s.get("overflows") or 0)
+        old = getattr(self, "_drops", None)
+        self._drops = now
+        if not old or any(n < o for n, o in zip(now, old)):
+            return  # first look or a new player: counters from zero
+        what = [f"{n - o} {t}" for n, o, t in zip(now, old, ("buffer drops", "sound card gaps", "full buffer")) if n > o]
+        if what:
+            self.log("Audio: " + ", ".join(what) + f" (total drops {now[0]}, card {now[1]}, full {now[2]})")
+
     def _update(self):
+        try:
+            self._update_once()
+        except Exception:
+            self._gui_error(*sys.exc_info())
+        finally:
+            self.root.after(120, self._update)  # one error must not stop the display
+
+    def _update_once(self):
         self.tick += 1
         snap = self.client.snapshot()
         self.snap = snap
+        if self.tick % 50 == 0:
+            self._log_drops(snap)
+        rows = self.client.player.recent(0.13)  # every chunk since the last refresh: no peak missed
+        self._feed_wave(snap, rows)
+        if self.tick % 4 == 0:
+            self._chat_refresh(snap)
         for i in (0, 1):
-            lv = snap["levels"][i]
+            lv = max((r[1 + i] for r in rows), default=0.0) if snap["player"] == "playing" else 0.0
             self.vu[i] = lv if lv > self.vu[i] else self.vu[i] * 0.8
         self._draw_lcd()
 
+        if self.tick % 500 == 1:  # about once a minute, also right after the start
+            self._forget_off()
         if self.tick % 8 == 0:
             self.dir.poll(self._playing_cid())
             self.mystats.tick(snap, list(self.dir.stations.values()))
@@ -630,6 +1097,7 @@ class App:
                 st.name = snap["name"] or st.name
                 st.listeners, st.now_playing, st.heard = snap["listeners"], snap["track"], time.time()
                 st.on_air, st.slots = True, snap["slots"]
+                st.set_air(True)
                 st.kbps = snap["kb"] or st.kbps
                 st.version = snap["v"] or st.version
             gone = snap["state"] == "ended" or (snap["state"] == "failed" and
@@ -640,31 +1108,15 @@ class App:
                 self.dir.mark_off(st.call_id)
             if not gone:
                 self._marked_off = None
-            sel = self.tree.selection()
-            self.tree.delete(*self.tree.get_children())
-            playing = snap["call_id"] if snap["state"] == "playing" else None
-            for st in sorted(list(self.dir.stations.values()), key=lambda s: (not s.fav, not s.on_air, -s.heard)):
-                hops = st.hops
-                me = st.call_id == playing  # what we get only on the station we listen to
-                rx = ", ".join(x for x in (snap["q"].replace("Audio, ", ""),
-                                            f"{snap['ms']} ms" if snap["ms"] else "") if x) if me else ""
-                self.tree.insert("", "end", iid=st.call_id, values=(
-                    "★" if st.fav else "☆", st.name or "?", "ON" if st.on_air else "off", "✓" if self.cmds and self.cmds.subscribed(st.call_id) else "",
-                    st.listeners_text, st.quality, rx, f"{snap['kbps']:.1f}" if me else "", st.now_playing, st.call_id,
-                    hops if hops is not None else "", st.version, ago(st.heard)))
-            for cid in sel:
-                if self.tree.exists(cid):
-                    self.tree.selection_add(cid)
+            self._fill_stations(snap)
             self.cmd_box.configure(values=self._cmd_choices())
-            self.cmd_addr.configure(text=f"Commands go from your LXMF address {self.cmds.address}  (click to copy)"
-                                    if self.cmds else f"Commands: {self.cmds_wait}",
-                                    fg=DIM if self.cmds else AMBER)
             aw = self.cmds.announce_wait() if self.cmds else 0
             self.b_ann.configure(text=f"Announce in {hms(aw)}" if aw else "Announce",
                                  state="normal" if self.cmds and not aw else "disabled")
             if time.time() > self.flash[1]:
                 self.status.configure(text=f"Reticulum {'LOST' if rns_lost() else 'ok'}   stations {len(self.dir.stations)}   "
                                            f"client {self.client.identity.hash.hex()}", fg=DIM)
+                self.status_lx.configure(text=f"LXMF {self.cmds.address}" if self.cmds else "LXMF preparing...")
 
         if self.cmds_go:
             self._make_cmds()
@@ -678,6 +1130,7 @@ class App:
                 self.log(line)
                 self.flash = (line[:120], time.time() + 30)
                 self.status.configure(text=self.flash[0], fg=AMBER)
+                self.status_lx.configure(text="")  # back with the address when the notice is over
                 self.dir_dirty = True
         except queue.Empty:
             pass
@@ -692,7 +1145,55 @@ class App:
                 self.logbox.add(self.logq.get_nowait())
         except queue.Empty:
             pass
-        self.root.after(120, self._update)
+
+    def _effects_pick(self):
+        self.s["effects"] = ui_common.EFFECTS = self.v_effects.get()
+        self._changed()
+
+    def _lcd_h(self):
+        return ui_common.LCD_H + (ui_common.PWAVE_EXTRA if self.v_wave.get() else 0)
+
+    def _wave_pick(self):
+        self.s["waveform"] = self.v_wave.get()
+        self._changed()
+        self.lcd.configure(height=self._lcd_h())
+
+    def _feed_wave(self, snap, rows):
+        """Levels heard since the last refresh into the waveform of the track on now."""
+        import math
+        prog = snap["progress"]
+        if not (self.v_wave.get() and prog and snap["player"] == "playing" and rows):
+            return
+        peak = max(max(r[1], r[2]) for r in rows)
+        n = sum(r[3] for r in rows)
+        mean = math.sqrt(sum(r[4] for r in rows) / n) if n else 0.0
+        self.wave.add((snap["track"], prog[1]), prog[0], prog[1], peak, min(peak, mean))
+
+    def _spectrum_pick(self):
+        self.s["spectrum"] = self.v_spectrum.get()
+        self._changed()  # saves the settings file
+        self.spectrum = ui_common.Spectrum(rc.SAMPLE_RATE)  # starts from zero when switched on again
+
+    def _draw_spectrum(self, c, w, text_rows, frame, on):
+        """Analyser in the free space right of the first text rows, left of BUF / VOL / OUT. Off = no FFT, nothing drawn."""
+        from tkinter import font as tkfont
+        if not self.v_spectrum.get():
+            return
+        if not hasattr(self, "spectrum"):
+            self.spectrum = ui_common.Spectrum(rc.SAMPLE_RATE)
+        f = tkfont.nametofont(ui_common.LCD_FONT)
+        x0 = 12 + max(f.measure(t) for t in text_rows) + 24
+        keep = getattr(self, "_spec_x0", (0, 0))
+        x0 = max(x0, keep[1]) if keep[0] == w else x0  # no jumping when a row gets shorter
+        self._spec_x0 = (w, x0)
+        s = self.snap
+        title = (s["name"] or ("unknown station" if s["call_id"] else "radio-lxst"))[:30]
+        top = ui_common.spectrum_top(title, x0)
+        self.spectrum.draw(c, x0, top, values_x(w) - 10, ui_common.BAND_Y - 4, frame, on)
+        return x0, top
+
+    def _draw_track(self, c, y, x1, s, active):
+        ui_common.draw_track(c, y, x1, s["track"], s.get("show"), active, self.tick // 2)
 
     def _draw_lcd(self):
         c = self.lcd
@@ -700,6 +1201,7 @@ class App:
         w = c.winfo_width() or 600
         s = self.snap
         state = s["player"] if s["state"] == "playing" else s["state"]
+        ui_common.draw_theme_fx(c, w, c.winfo_height() or ui_common.LCD_H, state == "playing")
         active = state not in ("idle",)
         col = LCD if active else LCD_DIM
 
@@ -711,7 +1213,7 @@ class App:
         # buffer bar
         target = max(0.5, self.client.player.prefill)
         frac = min(1.0, s["buffer_s"] / (target + 4))
-        x0, x1 = w - 180, w - 108
+        x0, x1 = values_x(w), w - 108
         c.create_text(x0, 44, text=f"BUF {s['buffer_s']:.1f}s", anchor="w", fill=col, font=LCD_FONT)
         c.create_rectangle(x0, 54, x1, 60, outline=LCD_DIM)
         if active:
@@ -720,28 +1222,46 @@ class App:
         if self.client.player.muted:
             c.create_text(x0, 74, text="MUTE", anchor="w", fill=AMBER, font=LCD_FONT)
         else:
-            c.create_text(x0, 74, text=f"VOL {self.client.player.volume_db:+.1f}", anchor="w", fill=col, font=LCD_FONT)
+            lcd_value(c, x0, 74, f"VOL {self.client.player.volume_db:+5.1f}", "dB", col)
         od = self.client.player.out_db
-        c.create_text(x0, 89, text=f"OUT {od:5.1f}" if od is not None else "OUT   --", anchor="w", fill=col, font=LCD_FONT)
+        lcd_value(c, x0, 89, f"OUT {od:5.1f}" if od is not None else "OUT    --", "LUFS", col)
+        pk = ui_common.peak_db(c, self.vu, active)
+        lcd_value(c, x0, 104, f"OUT {pk:5.1f}" if pk is not None else "OUT    --", "dBFS pk", col)
 
         msg = s["message"] or ""
+        rx = ", ".join(x for x in (s["q"].replace("Audio, ", ""), f"{s['ms']} ms" if s["ms"] else "") if x)
         lines = [
             f"CALL ID  {s['call_id'] or '-'}",
             f"STATE    {state.upper()}  {msg[:30]}" + (f"   LISTENERS {s['listeners']}" + (f"/{s['slots']}" if s['slots'] else "")
                                              if s['listeners'] is not None else ""),
-            f"TIME     {hms(s['time'])}   {s['kbps']:.1f} kbit/s   HOPS {s['hops'] if s['hops'] is not None else '-'}"
-            f"   DROPS {s['underruns']}" + (f" CARD {s['card_gaps']}" if s['card_gaps'] else "")
-            + (f" FULL {s['overflows']}" if s.get('overflows') else ""),
-            f"TRACK    {s['track'][:46] or '-'}",
+            f"TIME     {hms(s['time'])}   {s['kbps']:.1f} kbit/s   HOPS {s['hops'] if s['hops'] is not None else '-'}",
+            f"STATION  {'v' + s['v'].lstrip('v') if s['v'] else '-'}   QUALITY {rx[:28] or '-'}",
         ]
         for i, t in enumerate(lines):
             c.create_text(12, 44 + i * 18, text=t, anchor="w", fill=col, font=LCD_FONT, tags=("cid",) if i == 0 else ())
-        draw_progress(c, 12, w - 192, 117, s["progress"], active, s["live"], self.tick // 2)
+        pl = self.client.player
+        playing = state == "playing" and max(pl.levels) > 0
+        spec = self._draw_spectrum(c, w, lines, pl.spec_frame if playing else None, playing)
+        ui_common.draw_separators(c, w, c.winfo_height() or ui_common.LCD_H, spec)
+        # bottom band, full width: track row (STAMP at its end while stamping), progress bar
+        ty, tx1 = ui_common.BAND_TEXT_Y, w - (92 if self.stamping else 12)
+        self._draw_track(c, ty, tx1, s, active)
+        wave = self.v_wave.get()
+        bar = draw_progress(c, 12, w - 12, ui_common.BAND_BAR_Y + (ui_common.PWAVE_EXTRA if wave else 0),
+                            s["progress"], active, s["live"], self.tick // 2)
+        if wave:  # waveform of what has been heard, its own section above the bar
+            ly = ui_common.BAND_SEP_Y + ui_common.PWAVE_EXTRA
+            c.create_line(8, ly, w - 8, ly, fill=ui_common.mix_color(LCD_DIM, LCD_BG, 0.35))
+            x0, x1 = bar or (12, w - 12)
+            pos, dur = s["progress"] or (0, 0)
+            self.wave.draw(c, x0, x1, ui_common.BAND_SEP_Y + ui_common.PWAVE_EXTRA // 2, 16,
+                           (s["track"], dur) if s["progress"] else None, pos / dur if dur else 0,
+                           state == "playing")
         draw_vu(c, w, self.vu, active)
         if self.stamping:
             on = (self.tick // 5) % 2 == 0
-            c.create_rectangle(w - 180, 88, w - 108, 106, outline=AMBER, fill=AMBER if on else LCD_BG)
-            c.create_text(w - 144, 97, text="STAMP", fill=LCD_BG if on else AMBER, font=LCD_BOLD)
+            c.create_rectangle(w - 84, ty - 9, w - 12, ty + 9, outline=AMBER, fill=AMBER if on else LCD_BG)
+            c.create_text(w - 48, ty, text="STAMP", fill=LCD_BG if on else AMBER, font=LCD_BOLD)
 
 
 def main():

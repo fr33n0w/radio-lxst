@@ -3,3 +3,4 @@ lxmf
 lxst
 numpy
 psutil
+cbor2

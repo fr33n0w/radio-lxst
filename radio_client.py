@@ -4,6 +4,7 @@
 import os
 import sys
 import json
+import math
 import time
 import types
 import argparse
@@ -12,6 +13,7 @@ from collections import deque
 
 import numpy as np
 import RNS
+import bpm as bpmdet
 from RNS.vendor import umsgpack as mp
 
 try:
@@ -21,7 +23,7 @@ except Exception:
 
 from LXST.Codecs import Opus
 
-__version__ = "0.7"
+__version__ = "0.8"
 
 STATION_ASPECT = "radiolxst.station"
 FIELD_SIGNALLING = 0x00
@@ -31,11 +33,13 @@ FIELD_LISTENER = "radiolxst_listener"  # our name, sent to the station inside th
 STATUS_BUSY, STATUS_REJECTED, STATUS_AVAILABLE, STATUS_RINGING = 0x00, 0x01, 0x03, 0x04
 STATUS_CONNECTING, STATUS_ESTABLISHED = 0x05, 0x06
 PREFERRED_MODE, PREFERRED_PROFILE = 0xF0, 0xFF
+STEADY_MS = 120
 MODE_HALF_DUPLEX = 0x02
 SAMPLE_RATE = 48000
 CHANNELS = 2
 
-PROFILES = {"SHQ": 0x60, "HQ": 0x50, "MQ": 0x40, "LBW": 0x30, "VLBW": 0x20, "ULBW": 0x10}
+# STEADY: SHQ in 120 ms packets, asked to the station (it can send High to the others)
+PROFILES = {"SHQ": 0x60, "STEADY": 0x60, "HQ": 0x50, "MQ": 0x40, "LBW": 0x30, "VLBW": 0x20, "ULBW": 0x10}
 
 CARD_BUFFER_S = 0.5             # sound card buffer: covers the 150-200 ms the audio thread waits for the GIL during a stamp
 CARD_KEEP_S = 30                # card left open (silent) this long after Stop
@@ -73,6 +77,20 @@ def drop_path(dh):
         pass
 
 
+
+def station_room(meta):
+    """(hub hash, room) of the station's RRC room from its status, None when it has none."""
+    import re
+    h, r = str(meta.get("rh") or ""), str(meta.get("rr") or "")
+    if re.fullmatch(r"[0-9a-f]{32}", h) and re.fullmatch(r"[^\s#]\S{0,31}", r):
+        return h, r
+    return None
+
+
+def no_onair(np_):
+    """Track text without the "ON AIR: " of stations before 0.8."""
+    return np_[8:] if np_.startswith("ON AIR: ") else np_
+
 class _Sink:
     channels = CHANNELS
     samplerate = SAMPLE_RATE
@@ -93,6 +111,21 @@ def _com_patch(soundcard):
     soundcard.platform = types.SimpleNamespace(win32_ver=lambda: ver)
     soundcard._com.release_com = lambda: None
     soundcard._Player.play = _safe_play
+    soundcard._PropVariant = _PropVariant
+
+
+class _PropVariant:
+    """LXST allocates 16 bytes but a PROPVARIANT is 24 on 64-bit: each device name read wrote past it into the heap."""
+
+    def __init__(self):
+        from LXST.Platforms.windows import soundcard
+        soundcard._com.init_com()
+        self._sc = soundcard
+        self._buf = soundcard._ffi.new("char[]", 32)  # zeroed, freed with the object
+        self.ptr = soundcard._ffi.cast("PROPVARIANT *", self._buf)
+
+    def __del__(self):
+        self._sc._ole32.PropVariantClear(self.ptr)
 
 
 def _safe_play(self, data):
@@ -315,8 +348,9 @@ class Player:
         self._step = 1.0
         self._rs = None
         self.levels = (0.0, 0.0)
+        self.spec_frame = None  # last frame played, for the display's analyser
         self.card_s = CARD_BUFFER_S
-        self.out_power = 0.0  # what reaches the card, 3 s average (L+R power, like the station's OUT)
+        self.meter = deque(maxlen=400)  # per chunk played: (time, peak L, peak R, samples, K energy), for VU and OUT
         self.running = False
         self._run_id = 0
         self._wake = threading.Event()
@@ -324,7 +358,28 @@ class Player:
 
     @property
     def out_db(self):
-        return -0.691 + 10 * np.log10(self.out_power) if self.state == "playing" and self.out_power > 1e-9 else None
+        """K-weighted loudness of the last 3 s played (LUFS short-term, ungated), None when not playing."""
+        if self.state != "playing":
+            return None
+        rows = self.recent(3.0)
+        n = sum(r[3] for r in rows)
+        return bpmdet.lufs_of(sum(r[4] for r in rows) / n) if n else None
+
+    def out_peak(self, seconds=2.0):
+        """Highest L/R peak played in the last seconds, dBFS; None when not playing or silent."""
+        if self.state != "playing":
+            return None
+        pk = max((max(r[1], r[2]) for r in self.recent(seconds)), default=0.0)
+        return 20 * math.log10(pk) if pk > 1e-6 else None
+
+    def recent(self, seconds):
+        """Meter rows (time, peak L, peak R, samples, K energy) of the last seconds, oldest first."""
+        rows = list(self.meter)
+        cut = time.monotonic() - seconds
+        i = len(rows)
+        while i and rows[i - 1][0] >= cut:
+            i -= 1
+        return rows[i:]
 
     @property
     def buffer_s(self):
@@ -451,7 +506,8 @@ class Player:
                 f = np.clip(f * 10 ** (self.volume_db / 20), -1.0, 1.0)
             peak = np.abs(f).max(axis=0)
             self.levels = (float(peak[0]), float(peak[-1]))
-            self.out_power += (float(np.mean(f * f)) * 2 - self.out_power) * min(1.0, len(f) / SAMPLE_RATE / 3)
+            self.spec_frame = f  # the display's analyser takes it from here
+            self.meter.append((time.monotonic(), self.levels[0], self.levels[1], len(f), bpmdet.k_power(f) * len(f)))
             if fed and self._card_empty(player):
                 self.card_gaps += 1
             player.play(fit_channels(f, getattr(player, "channels", CHANNELS)).astype(np.float32))
@@ -492,6 +548,13 @@ class Station:
         self.version = ""  # radio-lxst version the station sent (announce or status)
         self.fav = False  # starred by the user: listed first
         self.heard = time.time()
+        self.off_since = None  # when we first saw it off air or silent (None = on air or not known yet)
+
+    def set_air(self, on):
+        if on:
+            self.off_since = None
+        elif self.off_since is None:
+            self.off_since = time.time()
 
     @property
     def listeners_text(self):
@@ -515,7 +578,7 @@ class Station:
         return {"call_id": self.call_id, "name": self.name, "listeners": self.listeners,
                 "now_playing": self.now_playing, "kbps": self.kbps, "on_air": self.on_air, "heard": self.heard,
                 "slots": self.slots, "emitted": self.emitted, "legacy": self.legacy, "checked": self.checked,
-                "version": self.version, "fav": self.fav}
+                "version": self.version, "fav": self.fav, "off_since": self.off_since}
 
 
 class Directory:
@@ -542,6 +605,9 @@ class Directory:
                     s.checked = d.get("checked", 0) or 0
                     s.version = str(d.get("version") or "")
                     s.fav = bool(d.get("fav", False))
+                    s.off_since = d.get("off_since")
+                    if s.off_since is None and not s.on_air:
+                        s.off_since = time.time()  # list from an older version: counted from now
                     self.stations[s.call_id] = s
         except Exception:
             pass
@@ -567,11 +633,13 @@ class Directory:
                 return
             if "air" in info:
                 # station before 0.4: its state is in the announce
-                s = Station(cid, str(info.get("n", ""))[:48], info.get("l"), str(info.get("np", ""))[:64],
+                s = Station(cid, str(info.get("n", ""))[:48], info.get("l"), no_onair(str(info.get("np", ""))[:112]),
                             info.get("kb"), bool(info.get("air", True)))
                 s.slots = info.get("s") or 0
                 s.fav = bool(old and old.fav)
                 s.legacy = True
+                s.off_since = old.off_since if old else None
+                s.set_air(s.on_air)
                 RNS.log(f"Heard station {s.name or cid} ({'on air' if s.on_air else 'off air'})", RNS.LOG_NOTICE)
             else:
                 # the announce only says the station exists: its state is asked (status request)
@@ -632,10 +700,12 @@ class Directory:
                 if s.on_air or s.listeners or s.now_playing != "no reply":
                     RNS.log(f"Station {s.name or s.call_id}: no reply to status", RNS.LOG_INFO)
                 s.on_air, s.listeners, s.now_playing = False, None, "no reply"
+                s.set_air(False)
                 s.fails += 1
             else:
                 s.on_air, s.listeners = bool(st.get("air")), st.get("l")
-                s.now_playing = str(st.get("np") or "")[:64] if s.on_air else "off air"
+                s.set_air(s.on_air)
+                s.now_playing = no_onair(str(st.get("np") or "")[:112]) if s.on_air else "off air"
                 s.slots = st.get("s") or 0
                 s.kbps = st.get("kb", s.kbps)
                 s.name = str(st.get("n") or s.name)[:48]
@@ -668,7 +738,24 @@ class Directory:
         s = self.stations.get(call_id)
         if s and (s.on_air or s.listeners or s.now_playing != "offline"):
             s.on_air, s.listeners, s.now_playing = False, 0, "offline"
+            s.set_air(False)
             self.save()
+
+    def forget_off(self, hours, keep=()):
+        """Drop stations off air (or silent) for more than hours, favourites and keep excepted: no more status
+        or path requests for them. A new announce lists them again. Returns the names dropped."""
+        now, gone = time.time(), []
+        for s in list(self.stations.values()):
+            if s.fav or s.call_id in keep or s.on_air or s.off_since is None:
+                continue
+            if now - s.off_since > hours * 3600:
+                self.stations.pop(s.call_id, None)
+                gone.append(s.name or s.call_id)
+        if gone:
+            self.save()
+            if callable(self.on_change):
+                self.on_change()
+        return gone
 
     def name_of(self, call_id):
         s = self.stations.get(call_id)
@@ -727,6 +814,7 @@ class Client:
         self.call_id = None
         self.station_name = ""
         self.profile = PROFILES["SHQ"]
+        self.steady = False  # quality STEADY: 120 ms packets
         self.started = None
         self.bytes = 0
         self.frames = 0
@@ -756,7 +844,8 @@ class Client:
 
     def _send_name(self, link):
         try:
-            RNS.Packet(link, mp.packb({FIELD_LISTENER: {"n": self.listener_name}}), create_receipt=False).send()
+            info = {"n": self.listener_name, "ms": STEADY_MS if self.steady else 0, "a": "radio-lxst", "v": __version__}
+            RNS.Packet(link, mp.packb({FIELD_LISTENER: info}), create_receipt=False).send()
         except Exception:
             pass
 
@@ -853,6 +942,17 @@ class Client:
     def _signal(self, link, signals):
         RNS.Packet(link, mp.packb({FIELD_SIGNALLING: signals}), create_receipt=False).send()
 
+    def set_quality(self, name):
+        """Quality by name (PROFILES): Opus profile and, for STEADY, the 120 ms packets."""
+        steady = name == "STEADY"
+        if steady != self.steady:
+            self.steady = steady
+            link = self.link
+            if self.state == "playing" and link is not None and link.status == RNS.Link.ACTIVE:
+                self._send_name(link)
+                RNS.log(f"{'Steady' if steady else 'Station'} packets asked to the station", RNS.LOG_NOTICE)
+        self.set_profile(PROFILES.get(name, 0x60))
+
     def set_profile(self, profile):
         """New quality: kept for the next tune, and asked on the open call (the station switches codec)."""
         if profile == self.profile:
@@ -908,6 +1008,9 @@ class Client:
         for s in msg.get(FIELD_SIGNALLING, []) if isinstance(msg.get(FIELD_SIGNALLING), list) else []:
             if s == STATUS_BUSY:
                 m = self.meta
+                if m.get("x") in ("kicked", "banned"):
+                    self._fail("removed by the station" if m["x"] == "kicked" else "banned by the station")
+                    continue
                 full = f" ({m['l']}/{m['s']})" if m.get("s") and m.get("l") is not None else ""
                 self._fail(f"station full{full}, try later")
             elif s == STATUS_REJECTED:
@@ -1069,7 +1172,7 @@ class Client:
         track, prog = self.heard_track(shown, shown_t)
         return {
             "state": self.state, "message": self.message, "call_id": cid,
-            "name": name, "listeners": meta.get("l"), "slots": meta.get("s") or 0, "track": track, "progress": prog,
+            "name": name, "listeners": meta.get("l"), "slots": meta.get("s") or 0, "track": no_onair(track), "show": str(meta.get("t") or "")[:48], "chat": station_room(meta), "progress": prog,
             "live": self.live_text(shown), "v": str(meta.get("v") or "")[:16],
             "q": str(meta.get("q") or "")[:24], "ms": meta.get("ms"), "kb": meta.get("kb"),  # what this client gets (0.7 stations)
             "time": el, "kbps": self.bytes * 8 / el / 1000 if el > 1 else 0,
@@ -1183,13 +1286,20 @@ def main():
     cl.player.volume_db = a.volume
     cl.reconnect = a.reconnect
     directory.on_heard = cl.station_back
+    cl.steady = a.quality == "STEADY"
     cl.tune(a.call_id, PROFILES[a.quality], directory.name_of(a.call_id.lower()))
     try:
         while True:
             time.sleep(2)
             s = cl.snapshot()
-            print(f"\r{s['state']:<10} {s['message'][:24]:<24} buffer {s['buffer_s']:4.1f} s  "
-                  f"{s['kbps']:5.1f} kbit/s  dropouts {s['underruns']}  card {s['card_gaps']}   ", end="", flush=True)
+            lu, pk = cl.player.out_db, cl.player.out_peak(2.0)
+            out = (f"OUT {lu:5.1f} LUFS" if lu is not None else "OUT    -- LUFS") + \
+                  (f" pk {pk:5.1f} dBFS" if pk is not None else " pk    -- dBFS")
+            msg = f" {s['message'][:20]}" if s["message"] else ""
+            line = (f"{s['state']}{msg}  buf {s['buffer_s']:.1f}s  {s['kbps']:.1f} kbit/s  {out}  drops {s['underruns']}"
+                    + (f" card {s['card_gaps']}" if s["card_gaps"] else ""))
+            print(f"\r{line:<{max(len(line), getattr(main, '_w', 0))}}", end="", flush=True)  # blanks clear a longer old line
+            main._w = len(line)
             if s["state"] in ("failed", "ended"):
                 print()
                 break

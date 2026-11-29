@@ -39,6 +39,14 @@ def who(dest_hash, name=None):
     return dest_hash.hex() + (f" ({name})" if name else "")
 
 
+def chat_line(radio):
+    """The station's RRC room for the info reply, "" when it is not in one."""
+    ch = getattr(radio, "chat", None)
+    if not ch or not ch.want:
+        return ""
+    return f"\nChat: #{ch.room} on the RRC hub {ch.want[0]}"
+
+
 # what each reply says by default; {placeholders} are filled when it is sent
 DEFAULT_REPLIES = {
     "hello": 'Hello, this is "{name}" - Radio-LXST Station - '
@@ -48,25 +56,49 @@ DEFAULT_REPLIES = {
              "info - about the station\n"
              "status - on air, listeners, now playing\n"
              "link - addresses and where to get radio-lxst\n"
-             "subscribe - get a message when the station goes on air\n"
+             "subscribe - get a message when the station goes on or off air\n"
              "unsubscribe - stop those messages"),
     "info": ("{name} - Radio-LXST Station {version}\n"
              "Source: {source}\n"
              "Quality: Opus up to {kbps} kbit/s\n"
-             "Subscribers: {subscribers}"),
+             "Subscribers: {subscribers}{chat}{page}"),
     "status_on": "{name} is on air for {uptime}\nListeners: {listeners}\nNow playing: {now_playing}\n\n{stats}",
     "status_off": "{name} is off air.\n\n{stats}",
     "link": ("Call ID: {call_id}\n"
-             "Dial it in Sideband or rnphone (Voice, profile SHQ), or in the radio-lxst client.\n"
+             "Dial it in Sideband or rnphone (Voice, profile SHQ), or in the radio-lxst player.\n"
              "LXST destination: {lxst}\n"
              "LXMF address (messages): {lxmf}\n"
              "Station announce: {station}\n"
-             "Get the radio-lxst station and client: {repo}"),
-    "subscribed": "Subscribed: you will get a message when {name} goes on air. Send unsubscribe to stop.",
+             "Get the radio-lxst station and player: {repo}{page}"),
+    "subscribed": "Subscribed: you will get a message when {name} goes on or off air. Send unsubscribe to stop.",
     "already_subscribed": "You are already subscribed.",
     "unsubscribed": "Unsubscribed, no more messages.",
     "not_subscribed": "You were not subscribed.",
     "on_air": '"{name}" is on air now - Now playing: {now_playing}',
+    "off_air": '"{name}" is off air now.',
+    # RRC room: one line each (new lines become " - "), !commands answered in the room
+    "rrc_help": "Commands: !now !last !status !listeners !toplisteners !stats !top !info !link !page !help",
+    "rrc_now": "♪ {now_playing}",
+    "rrc_status_on": "{name} is on air for {uptime} - {listeners} listening - Now playing: {now_playing}",
+    "rrc_status_off": "{name} is off air.",
+    "rrc_info": "{name} - Radio-LXST Station {version} - Source: {source} - Opus up to {kbps} kbit/s",
+    "rrc_link": "Listen: Call ID {call_id} (radio-lxst player, Sideband, rnphone){lxmf_line}{page} - Get radio-lxst: {repo}",
+    "rrc_last": "Played before: {last}",
+    "rrc_listeners": "{listeners} listening now (places: {slots})",
+    "rrc_fans": "Top listeners: {fans}",
+    "rrc_stats": ("Since the start {run_time} ago: {run_listens} listens, peak {run_peak}, {run_tracks} tracks - "
+                  "All time: {all_listens} listens, peak {all_peak}, {all_tracks} tracks"),
+    "rrc_top": "Most played: {top}",
+    "rrc_top_off": "{name} does not share its most played tracks.",
+    "rrc_page": "NomadNet page: {nomadnet}",
+    "rrc_page_off": "{name} has no NomadNet page.",
+    "rrc_slow": "{who}, too many commands: try again in {wait} s",
+    "rrc_np": "♪ Now playing: {now_playing}",
+    "rrc_np_show": "♪ {now_playing}",
+    "rrc_greet": "→ {who} tuned in, {listeners} listening now",
+    "rrc_on_air": "▶ {name} is on air now - {now_playing}",
+    "rrc_restart": "↻ {name} is restarting, back in a few seconds",
+    "rrc_off_air": "■ {name} is off air now",
 }
 # what the GUI lists: key, label
 REPLY_LABELS = (
@@ -75,11 +107,95 @@ REPLY_LABELS = (
     ("subscribed", "subscribe (new)"), ("already_subscribed", "subscribe (already)"),
     ("unsubscribed", "unsubscribe (done)"), ("not_subscribed", "unsubscribe (was not)"),
     ("on_air", "On-air message to subscribers"),
+    ("off_air", "Off-air message to subscribers"),
 )
-CUSTOM = {k for k, _ in REPLY_LABELS}  # link is not: its addresses and repo stay as they are
+RRC_LABELS = (
+    ("rrc_help", "!help"), ("rrc_now", "!now (on air)"), ("rrc_status_on", "!status (on air)"),
+    ("rrc_status_off", "!status, !now (off air)"), ("rrc_last", "!last"), ("rrc_listeners", "!listeners"),
+    ("rrc_fans", "!toplisteners"),
+    ("rrc_stats", "!stats"), ("rrc_top", "!top"), ("rrc_top_off", "!top (Most played off)"), ("rrc_info", "!info"),
+    ("rrc_page", "!page"), ("rrc_page_off", "!page (no node)"), ("rrc_slow", "Too many commands"),
+    ("rrc_np", "Now playing line"), ("rrc_np_show", "Now playing line (with show)"),
+    ("rrc_greet", "Listener tuned in"), ("rrc_on_air", "On air"), ("rrc_restart", "Restarting"),
+    ("rrc_off_air", "Off air"),
+)
+ALL_LABELS = REPLY_LABELS + RRC_LABELS
+CUSTOM = {k for k, _ in ALL_LABELS}  # link is not: its addresses and repo stay as they are
 PLACEHOLDERS = ("name", "version", "source", "kbps", "subscribers", "listeners", "slots", "uptime",
-                "now_playing", "call_id", "lxst", "lxmf", "station", "repo", "stats")
+                "now_playing", "call_id", "lxst", "lxmf", "station", "repo", "stats", "chat", "page", "nomadnet")
+RRC_PLACEHOLDERS = tuple(p for p in PLACEHOLDERS if p not in ("stats", "chat"))
+RRC_COMMANDS = {"help": "rrc_help", "now": "rrc_now", "track": "rrc_now", "np": "rrc_now", "status": "rrc_status_on",
+                "uptime": "rrc_status_on", "info": "rrc_info", "link": "rrc_link", "last": "rrc_last",
+                "listeners": "rrc_listeners", "toplisteners": "rrc_fans", "toplistener": "rrc_fans",
+                "fans": "rrc_fans", "stats": "rrc_stats", "top": "rrc_top", "page": "rrc_page"}
+# placeholders only some room lines have
+RRC_EXTRA = {"rrc_greet": ("who",), "rrc_slow": ("who", "wait"),"rrc_last": ("last",), "rrc_top": ("top",), "rrc_fans": ("fans",),
+             "rrc_stats": ("run_time", "run_listens", "run_peak", "run_tracks", "all_listens", "all_peak", "all_tracks")}
+
+
+def page_url(r):
+    """The station's NomadNet page (node:/page/index.mu) while its node is on, else ""."""
+    page = getattr(r, "page", None)
+    if page is None or not getattr(page, "enabled", False):
+        return ""
+    import station_page
+    return f"{page.node_hash}:{station_page.PAGE_PATH}"
+
+
+def short_time(sec):
+    """2d 3h, 1h 5m, 12m, 40s"""
+    sec = int(max(0, sec))
+    d, h, m = sec // 86400, sec // 3600 % 24, sec // 60 % 60
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m" if m else f"{sec}s"
+
+
+def station_values(r):
+    """Placeholders every reply can use (LXMF and RRC)."""
+    m = r.meta()
+    lx = r.lx if getattr(r, "lxmf_on", False) else None
+    st = RNS.Destination.hash_from_name_and_identity("radiolxst.station", bytes.fromhex(r.identity_hash))
+    node = page_url(r)
+    return {
+        "name": r.name, "version": m["v"], "source": r.source_kind() or "none", "kbps": m["kb"],
+        "subscribers": len(lx.subs) if lx else 0, "listeners": m["l"], "slots": m.get("s") or "no limit",
+        "uptime": short_time(time.time() - r.on_air_since) if r.on_air and r.on_air_since else "-",
+        "now_playing": r.now_playing_text(), "call_id": r.identity_hash, "lxst": r.dest.hash.hex(),
+        "lxmf": lx.dest.hash.hex() if lx else "-", "station": st.hex(), "repo": REPO_URL, "chat": chat_line(r),
+        "page": f"\nNomadNet page: {node}" if node else "", "nomadnet": node or "-",
+        "lxmf_line": f"\nLXMF: {lx.dest.hash.hex()}" if lx else "",  # for !link, not listed
+    }
 REPLY_MAX = 2000
+ADMIN_REPLY_MAX = 4000
+ADMIN_TYPE = "radiolxst.admin"  # in FIELD_CUSTOM_TYPE: the radio-lxst client shows its admin row
+
+
+def admin_fields(on):
+    return {LXMF.FIELD_CUSTOM_TYPE: ADMIN_TYPE, LXMF.FIELD_CUSTOM_DATA: {"admin": bool(on)}}
+ADMINS_FILE = "admins.json"
+NO_ADMIN = ("Commands over LXMF work only on a station started from the terminal "
+            "(this one runs with the GUI). Public commands: help / info / status / link / subscribe / unsubscribe")
+
+
+def load_admins(storage):
+    """LXMF addresses (32 hex) allowed to run station commands by message."""
+    try:
+        with open(os.path.join(storage, ADMINS_FILE), encoding="utf-8") as f:
+            return [h for h in json.load(f) if isinstance(h, str) and len(h) == 32]
+    except Exception:
+        return []
+
+
+def save_admins(storage, admins):
+    path = os.path.join(storage, ADMINS_FILE)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(sorted(admins), f, indent=2)
+    os.replace(tmp, path)
 
 
 class _Keep(dict):
@@ -131,9 +247,11 @@ class StationLXMF:
         self.enabled = True
         self.lock = threading.Lock()
         self.subs = self._load()
+        self.admins = set(load_admins(storage))
         self.recent = {}
         self.key_wait = set()  # senders whose key is being fetched
         self.last_notify = 0
+        self.last_off = 0
         self.outq = queue.Queue()
         threading.Thread(target=self._send_loop, daemon=True).start()
 
@@ -226,9 +344,36 @@ class StationLXMF:
             hits.append(now)
         self.radio.stats.inc("lxmf_msgs")
         cmd = text.split()[0].lower().strip("/!.") if text else ""
+        if src.hex() in self.admins and text and getattr(self.radio, "admin_on", True):
+            # own thread: a slow command (rescan of a big folder) must not hold the LXMF router
+            threading.Thread(target=self._admin, args=(src, name, text.lstrip("/!"), cmd), daemon=True).start()
+            return
         self.send(src, self._answer(cmd, src, name), cmd if cmd in self.COMMANDS else "hello")
 
     COMMANDS = ("help", "info", "status", "link", "subscribe", "unsubscribe")
+
+    def _admin(self, src, name, line, cmd):
+        run = getattr(self.radio, "admin_run", None)
+        if run is None:
+            text = NO_ADMIN if cmd not in self.COMMANDS else self._answer(cmd, src, name)
+        else:
+            try:
+                text = "\n".join(run(line, f"LXMF {who(src, name)}")) or "ok"
+            except Exception as e:  # CtlError: what was wrong, as the terminal shows it
+                if str(e).startswith("unknown command") and cmd in self.COMMANDS:
+                    text = self._answer(cmd, src, name)
+                else:
+                    text = f"err {e}"
+        if len(text) > ADMIN_REPLY_MAX:
+            text = text[:ADMIN_REPLY_MAX - 40].rsplit("\n", 1)[0] + "\n... (cut, ask for less)"
+        self.send(src, text, "admin reply", admin_fields(True))
+
+    def admin_notice(self, h, on):
+        """Tell an address it was made admin or taken off (Sideband shows the text, our client the row)."""
+        name = self.radio.name
+        text = (f'You are now admin of "{name}": send help for the station commands.' if on
+                else f'You are no longer admin of "{name}".')
+        self.send(bytes.fromhex(h), text, "admin notice", admin_fields(on))
 
     def _answer(self, cmd, src, name):
         if cmd == "link":
@@ -264,17 +409,9 @@ class StationLXMF:
 
     # replies: templates from storage/replies.json, the defaults where empty
     def values(self):
-        r = self.radio
-        m = r.meta()
-        st = RNS.Destination.hash_from_name_and_identity("radiolxst.station", bytes.fromhex(r.identity_hash))
-        return {
-            "name": r.name, "version": m["v"], "source": r.source_kind() or "none", "kbps": m["kb"],
-            "subscribers": len(self.subs), "listeners": m["l"], "slots": m.get("s") or "no limit",
-            "uptime": RNS.prettytime(time.time() - r.on_air_since) if r.on_air and r.on_air_since else "-",
-            "now_playing": r.now_playing_text(), "call_id": r.identity_hash, "lxst": r.dest.hash.hex(),
-            "lxmf": self.dest.hash.hex(), "station": st.hex(), "repo": REPO_URL,
-            "stats": lxmf_text(r.stats.view()),
-        }
+        v = station_values(self.radio)
+        v.update(subscribers=len(self.subs), lxmf=self.dest.hash.hex(), stats=lxmf_text(self.radio.stats.view()))
+        return v
 
     def reply(self, key, values=None):
         return render(self.replies.get(key) or DEFAULT_REPLIES[key], values or self.values(), key)
@@ -305,19 +442,40 @@ class StationLXMF:
         for k in subs:
             self.send(bytes.fromhex(k), text, "on-air")
 
-    def send(self, dest_hash, text, what):
-        self.outq.put((dest_hash, text, what))
+    def notify_off_air(self):
+        threading.Thread(target=self._notify_off, daemon=True).start()
+
+    def _notify_off(self):
+        time.sleep(NOTIFY_DELAY)
+        if not self.enabled or self.radio.on_air:  # back on air already: nothing to say
+            return
+        with self.lock:
+            subs = list(self.subs)
+        if not subs:
+            return
+        if time.time() - self.last_off < NOTIFY_MIN_GAP:
+            RNS.log(f"Off-air message to subscribers skipped, last one under {NOTIFY_MIN_GAP // 60} min ago",
+                    RNS.LOG_NOTICE)
+            return
+        self.last_off = time.time()
+        text = self.reply("off_air")
+        RNS.log(f"Off-air message to {len(subs)} subscriber(s)", RNS.LOG_NOTICE)
+        for k in subs:
+            self.send(bytes.fromhex(k), text, "off-air")
+
+    def send(self, dest_hash, text, what, fields=None):
+        self.outq.put((dest_hash, text, what, fields))
 
     def _send_loop(self):
         while True:
-            dest_hash, text, what = self.outq.get()
+            dest_hash, text, what, fields = self.outq.get()
             try:
-                self._send(dest_hash, text, what)
+                self._send(dest_hash, text, what, fields)
             except Exception as e:
                 RNS.log(f"LXMF {what} to {dest_hash.hex()} failed: {e}", RNS.LOG_ERROR)
             time.sleep(SEND_SPACING)
 
-    def _send(self, dest_hash, text, what):
+    def _send(self, dest_hash, text, what, fields=None):
         if not self.enabled:
             return
         ident = RNS.Identity.recall(dest_hash)
@@ -335,7 +493,7 @@ class StationLXMF:
             RNS.log(f"LXMF {what} to {who(dest_hash)} skipped: asks a stamp cost {cost}", RNS.LOG_NOTICE)
             return
         out = RNS.Destination(ident, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery")
-        m = LXMF.LXMessage(out, self.dest, text, desired_method=LXMF.LXMessage.OPPORTUNISTIC)
+        m = LXMF.LXMessage(out, self.dest, text, fields=fields, desired_method=LXMF.LXMessage.OPPORTUNISTIC)
         label = who(dest_hash)
         m.register_delivery_callback(lambda msg: RNS.log(f"LXMF {what} delivered to {label}", RNS.LOG_NOTICE))
         m.register_failed_callback(lambda msg: RNS.log(f"LXMF {what} to {label} failed", RNS.LOG_NOTICE))
