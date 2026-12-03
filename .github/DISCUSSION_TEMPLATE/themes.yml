@@ -1,0 +1,34 @@
+title: "[Theme] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share a radio-lxst theme. In the theme editor (Edit next to Theme, on the PC or in the Android app) press **Copy**, then paste below.
+        To use a theme from here: copy the text of its JSON box, open the theme editor and press **Paste**, then **Save and use**.
+  - type: input
+    id: name
+    attributes:
+      label: Theme name
+      placeholder: Night Owl
+    validations:
+      required: true
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot
+      description: Drop or paste an image of the station, the player or the app with the theme on.
+    validations:
+      required: true
+  - type: textarea
+    id: theme
+    attributes:
+      label: Theme JSON
+      description: What Copy in the theme editor gives (or the content of an exported .json file).
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Fonts, ideas behind it, anything else (optional).
