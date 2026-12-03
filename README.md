@@ -2,9 +2,9 @@
 
 Internet radio over [Reticulum](https://reticulum.network). Put a web radio stream, a folder of music or a live sound card input on the air, and listeners tune in by **calling** the station, like a phone call, with [LXST](https://pypi.org/project/lxst/): from the radio-lxst player, Sideband, Columba or rnphone.
 
-Version 0.8 · [Reticulum License](LICENSE)
+Version 0.9 · [Reticulum License](LICENSE)
 
-**Install guide (PDF):** [English](docs/radio-lxst_Install_Guide_EN.pdf) · [Italiano](docs/radio-lxst_Guida_Installazione_IT.pdf) - Windows, Linux, Raspberry Pi, station and player, Sideband/Columba/rnphone, LXMF commands, remote administration (admins, commands by message, the remote control), updates and common errors.
+**Install guide (PDF):** [English](docs/radio-lxst_Install_Guide_EN.pdf) · [Italiano](docs/radio-lxst_Guida_Installazione_IT.pdf) - Windows, Linux, Raspberry Pi, Android, station and player, themes, Sideband/Columba/rnphone, LXMF commands, remote administration (admins, commands by message, the remote control), updates and common errors.
 
 | Station | Player | Remote control |
 |---|---|---|
@@ -41,6 +41,21 @@ python3 radio_client_gui.py    # player
 ```
 
 The player plays through PulseAudio or PipeWire. If `pip` fails on `pycodec2` (pulled in by `lxst`, not used here): `sudo apt install libcodec2-dev` and retry.
+
+### Android
+
+Player only (Android 7+), with its own Reticulum inside: no Python or Sideband needed.
+
+1. On the phone, download `radio-lxst-player-0.9.apk` from the [Releases](../../releases) and open it (allow installs from your browser or file manager).
+2. Open the app: the first time it makes its identity and LXMF stamp (a few minutes, once). It connects by itself to a public node and the stations show up as they announce.
+3. Press **Play** on a station. To update, install the new APK over the old one: stations, favourites and settings stay.
+
+- **Player**: display, Play/Stop, Mute, Next, Random, favourite star, volume, quality (SHQ, STEADY, HQ, MQ...), buffer, **Heard today** (tap = that station again, long press = copy the title).
+- **Stations**: tap = listen, long press = favourites, copy Call ID or addresses, Forget. **Chat**: the station's RRC room. **Commands**: LXMF messages and the Admin row. **More**: Settings, My stats, Log (**Share log**), Status, About.
+- The notification has Play/Stop, Mute, Next, Random and Quit; a strip at the bottom of the other pages too.
+- **Settings**: your name, theme and theme editor (the same as on the PC), Leveler, station options, Reticulum interfaces (ready to use; **+ Backbone interface**, **+ Local network**, or the config file by hand), identity (Copy key, Import, New), **Save backup...** / **Restore...** (identity, stations, favourites, chat hubs, settings in one file).
+- **Screen off**: let the app run without battery limits (tap the yellow warning, or Settings > Battery settings), or Android slows it down and the audio skips.
+- **RNode over Bluetooth** (LoRa) is experimental: it connects, but LoRa is too slow for music.
 
 ## Terminal
 
@@ -122,8 +137,10 @@ Folder options (from the next track)
   jingles                    settings and the next one to play
   jingles on|off   jingles every N (1-99 tracks)   jingles order name|random
   jingles folder PATH        audio files played between the tracks (read again as they change)
-  jingles show on|off        rows for them in the playlist view, or a clean list
-  jingles remove N           skip the next jingle after track N (0 = before the first)
+  jingles show on|off        in the list as tracks (numbered, moved like them), or a clean list
+  jingles remove N           take out the jingle after track N, or skip the next one there
+  jingles add N              a jingle at random from the folder after track N, in the list
+  jingles minutes N          stream URL: a jingle every N minutes (1-240), the stream goes down under it
 Playlist (TRACKS = numbers from list, 3-7, 2,5,9 or part of a name)
   list [FROM [COUNT]]        tracks, > = on air, ~ = mixing, * = played since start
   find TEXT                  tracks with TEXT in the name
@@ -142,9 +159,15 @@ Playlist (TRACKS = numbers from list, 3-7, 2,5,9 or part of a name)
   bpm TRACKS                 analyse the BPM again
   rescan                     read the folder again
   confirm on|off             ask before Play now / Next track changes the track on air (GUI)
+Schedule (shows at set times, while on air)
+  schedule                   the list and what is on / next
+  schedule add DAYS HH:MM END PATH [SHOW NAME]   DAYS daily|mon-fri|sat-sun|mon,wed,...;
+                             END HH:MM or "end" (when the file / every track of the folder has played)
+  schedule remove|on|off N   schedule now N (start it now)   schedule stop (back to the station source)
 Output
   volume DB (-24..12)   limiter on|off   ceiling DB (-12..0)   normalize on|off|LUFS (-18..-8)
   show TEXT | show off       transmission name, before the track: "SHOW | track" (live)
+  hide on|off                hide titles: listeners, chat, LXMF see only the show name
   name TEXT   slots N (0 = no limit)   quality steady|high (live)   phone60 on|off
   announce start on|off   announce every MIN (0 = off, min 20)   autostart on|off (GUI)
   lxmf on|off   lxmf every HOURS   lxmf admin on|off (commands by message from the admins)
@@ -235,24 +258,29 @@ On Linux use `python3`.
 
 Server:
 - **Input**: stream URL, folder or line input (pick the device from the list, **Refresh** after plugging one in). The folder is read with all its subfolders. **Fade in/out** (default 3 s), **Mix tracks** (crossfade, default 5 s, wins over fade between tracks) and **Remove gaps** change from the next track, also on air. **Beatmix** (experimental, not always in time: fine for fun, not for a real live show; 8 to 128 beats, default 32) tries to mix like a DJ when both tracks have a BPM: the next track starts on a bar of the one playing, stretched to its tempo (pitch kept, at most 8%), so the beats fall together: it comes up over the first half of the mix, the old one goes down over the second half; after the mix the new one slides back to its own tempo. Before each mix the start of the new track is test-rendered and its kicks lined up with the old one. **Loop out** repeats 4, 8 or 16 beats of the old track from the mix point, **Loop in** the first beats of the new one, 4, 8 or 16 times; then the new track goes on. **Next track** and **Play now** also beatmix, on the first bar 2 s or more ahead. Turned on while on air, it works from the end of the next track. While two tracks are mixed (Beatmix or Mix) the station progress bar blinks amber and both tracks turn amber in the Playlist. With Beatmix on, the Log gets one line per change of track (tempos, stretch, beats found, or why it fell back to Mix/Fade) and, after the mix, how far apart the kicks of the two tracks were heard; the same lines go to `storage/beatmix.jsonl`. Tracks without a BPM, or too far apart, get Mix or Fade. With Beatmix on, Remove gaps cuts only the start and the end of tracks with a BPM. With a folder the display shows a progress bar of the track (elapsed, time left and length under it, from ffprobe), the player shows it too, in time with what it plays. Click the station bar to jump in the track (not during a mix); a click at the very end lands just before the mix, to try mixes without waiting. With a stream or line input the box shows a scrolling text instead: `HTTP STREAM: name` (the stream icy-name, or the URL) or `LINE INPUT: device` on the station, `LIVE STREAMING: name` on the player (the stream name only, never the URL or the device). If the stream sends the track title (StreamTitle, read every 20 s) it is added: `Live streaming - title`, also in the player track line, status replies and on-air messages; otherwise plain `Live streaming`. **Switch now** changes source on air, listeners stay connected: the old source keeps playing while the new one connects (no gap), then they crossfade (Mix seconds, else Fade, else a quick cut).
-- **Jingles** (Input, folder playlist only): a folder of jingles, one played every N tracks (1 to 99), **By name** in turn or **Random** (all of them once before one comes again). They mix or fade like the tracks (no beatmix), are not marked as played, not counted in Stats and not said in the RRC room. The folder is read again as you add or remove files. **Show in playlist** puts a ♪ row where each one will play: it stays there when you Play now another track, and **Remove** skips it; off keeps the list clean.
+- **Jingles** (Input, folder playlist only): a folder of jingles, one played every N tracks (1 to 99), **By name** in turn or **Random** (all of them once before one comes again). They mix or fade like the tracks (no beatmix), are not marked as played, not counted in Stats and not said in the RRC room. The folder is read again as you add or remove files. **Show in playlist** puts them in the list as numbered ♪ tracks: drag them like any track, **Remove** takes one out (no new one in its place). The list holds as many ahead as the folder has jingles; a played one moves forward. Changing every N or the order places them again; off keeps the list clean.
 - **Playlist**: the tracks of the folder set in Input (subfolders included), the one on air marked ▶. Drag a track or use ▲ ▼ beside the list to move it, **Queue next** puts it after the one on air, **Play now** (or double click) fades to it (if the station is off it asks, then goes on air; does nothing while a stream or line input is on air; with **Ask before changing track on air** it asks first, also for **Next track now**), **Next track now** skips to the next one, **Shuffle** and **Sort** (drop-down: title, BPM, length, plays, not played yet, last played, random) reorder the list once, **Rescan** reads the folder again (and the added ones). **+ Files** and **+ Folder** add tracks from anywhere: they stay where they are, only the playlist keeps them; **+ Playlist** adds the tracks of a playlist file (.m3u, .m3u8, .pls, .xspf, .wpl, .asx), skipping web links, missing files and formats the station cannot play (the Log says how many); **Remove** takes the selected tracks out of the list, the files on disk are not touched (a track of the folder comes back if you add it again with **+ Files**); **Clear** empties the list (asks first, files stay on disk), **+ Folder** on the playlist folder brings it back. **Played** marks the tracks aired since the station started (**Set unplayed** clears the mark), **Plays** and **Last played** are kept in `storage/played.json`, **Length** in `storage/bpm.json`. **BPM** is measured in the background, one track at a time (numpy only, cached in `storage/bpm.json`); **Detect BPM** measures the selected tracks again. Changes work on air. Your order is saved in `storage/playlist.json` and used at every On air (also by the terminal server): new files go to the end, removed ones drop out. **Shuffle every round** in Input mixes the list again each time it starts over. **Search** (Ctrl+F) shows only the tracks whose name or folder has all the words typed, with their own numbers: select them (Ctrl+A = all) and Remove, Queue next or Play now; tracks are not moved while searching, Esc or ✕ brings the whole list back.
 
 ![station playlist](screenshots/station_playlist.png)
+
+- **Schedule** (after Playlist): shows at set times, while on air. Each show has days, a start time, a file or a folder (optional shuffle) and a show name used as transmission name while it plays. At its start it crossfades in over the track on air. It ends at a set time, or when it has played (the file, or every track of the folder once). Then the station goes back to its own source: a folder goes on with the track after the one the show cut (that same track again if it had just started). **Start now** and **End show now** for a try; switching source by hand ends the show. Saved in `storage/schedule.json`. Terminal and LXMF: `schedule` commands (`schedule add` only from the terminal).
 
 - **Theme** (top right): 20 looks (Classic, Dark, Light, Amber, Blue Night, Synthwave, On Air Red, Nord, Sepia, Matrix, High Contrast, Ocean, Sunset, 8-bit Blue, Ice, Forest, Pocket Green, Cyberpunk, Mint, XMAS with snow on the display), changed at once: listeners stay on. The player has it next to Your name.
 
 ![themes](screenshots/themes.png)
 
+- **UI size** (after Theme, station, player and remote): 100% to 200%, everything grows together (text, display, lists). **Auto** takes the size of the desktop (a 2560x1440 screen at 150% gets 150%). Changed at once, saved.
 - **Spectrum** (next to Theme, station and player): bar analyser of the audio on the display, 30 Hz to 22 kHz. Untick it to save CPU on a small PC or a Pi.
 - **Waveform** (station, next to Spectrum): the shape of the track on air above the progress bar, played part lit; click it to jump in the track, like the bar. Worked out by ffmpeg in a second or two when the track starts (until then a thin line). Untick it for the plain bar.
-- **List columns**: Listeners and Stations fit their content; drag a column edge to set your width (kept), double click the edge to make it fit again. In the Playlist only Track follows the window width. Long lists show a scrollbar.
+- **Lyrics** (player, off by default): the words of the song heard, from [LRCLIB](https://lrclib.net). The player looks them up itself, only while the box is ticked (artist, title and length go to lrclib.net); the station sends nothing. In the display (two rows under the bar: the line sung now and the next one) or in a window with the whole text (**WINDOW »** in the display, **In the display** in the window) or both (**Both**, kept for the next time); closing the window moves them to the display, only the **Lyrics** box turns them off. Tracks from a folder follow the song; a text without timing follows it by estimate (**~**), streams get the text going by. A translation after the original (an [English] header) is shown under each line. **Sync** -0.5 / +0.5 s if the lines come late or early (**− 0 +** in the display too). The timing comes from the LRCLIB users who uploaded the text: it follows the song only when their version is the one on air, while a live version, a remix or an edit with other timing will drift. With the right title and a well-made text the lines are spot on. **Search...** looks by artist and title by hand, **Use this one** keeps the choice for that track. Your own `Artist - Title.lrc` or `.txt` in `storage/lyrics/` comes first. Found texts are kept in `storage/lyrics_cache/`, misses are asked again after 3 days.
+- **List columns**: Listeners and Stations fit their content; drag a column edge to set your width (kept), double click the edge to make it fit again. In the Playlist Track fills the window until you drag it: then it keeps your width, even wider than the window (the list scrolls sideways); hover on a cut title to read it whole. Long lists show a scrollbar.
 - **Stations order** (player): favourites, then subscribed stations, then the others, each by name; going on or off air moves nothing. A thin line closes the favourites.
 - **Forget stations off air** (player, on by default, 6 hours): stations off air or silent for longer leave the list, so no more status and path requests go out for them; favourites, subscribed stations and the one playing stay. A new announce lists them again.
 - The player keeps its window size and place.
 - **Display meters**: L/R peak meters in dB (-48 to 0 dBFS, every audio frame counted), amber line = limiter ceiling. VOL in dB, LIM = limiter gain reduction now in dB, OUT = loudness on air in LUFS (3 s), below it in dB RMS (3 s, no weighting: a different scale, usually 1-3 dB under the LUFS), then dBFS pk = the highest peak of the last 1.5 s, the number of the VU peak line. Frequencies under the spectrum, dB at its left (bar level, 0 = loud); yellow caps = peak of each bar (1.5 s), dashed line = limiter ceiling (station); GR = limiter gain reduction strip (full = 12 dB). The waveform is drawn at the level going on air (volume and Normalize included): dashed line = limiter ceiling, amber = peaks the limiter will hold, red ticks above = where it acted.
+- **Edit** (next to Theme, station, player and remote): theme editor. Start from a theme, then take the colours, fonts, progress bar and effect from different themes, change any colour (**Randomize colours** for new colours only, **Randomize** for everything), and save it with a name (Custom1, Custom2...). Custom themes show in the Theme menu of all three windows and are kept in `custom_themes.json`. **Export** saves a theme to a file to share, **Import** loads one (or a whole `custom_themes.json`) after checking it is a valid theme. **Copy** puts the theme on the clipboard as text, **Paste** loads a copied one. Share yours in [Discussions > Themes](https://github.com/fr33n0w/radio-lxst/discussions/categories/themes): Copy, then paste it in the form with a screenshot. The editor also has more bars (dots, slider, gradient, steps, ecg, ascii, tape) and effects (stars, scanlines, fireflies, aurora, notes, vinyl, drops).
 - **Effects** (station and player): the progress bar takes the style of the theme: LED segments (On Air Red, Amber, Sepia), 8-bit blocks (8-bit Blue, Pocket Green), neon tube (Synthwave, Cyberpunk, Sunset), falling glyphs (Matrix), water (Ocean, Ice, Blue Night, Forest), candy cane (XMAS); the other themes keep the plain bar. Some themes also get an effect behind the display: digital rain (Matrix), sun and grid (Synthwave), glitches (Cyberpunk), glowing lamp on air (On Air Red), bubbles (Ocean), snow (XMAS). Untick it for the plain bar and no effects.
-- **Settings**: station name, **Transmission name** (show or playlist on air, changed live: players, status replies, page and chat see `NAME | track`; empty or **Off** = just the track; terminal and LXMF: `show TEXT`, `show off`), quality, announce on air and every N minutes (20 at least), go on air at start. One announce every 10 minutes at most, Announce now included: one asked sooner waits for the 10 minutes and goes out if the station is still on air. Stop asks for confirmation, then sends no announce. **Next track now** (after Stop) skips to the next track of the folder on air, like the one in Playlist: it asks first when **Ask before changing** is on. **Restart** (last button) asks too, then opens the station again without a new announce: listeners are back in a few seconds. **LXMF**: autoresponder and subscriber messages on or off, LXMF address announced every N hours (1 at least, default 3), admin commands by message on or off. **Identity**: Call ID, LXST, LXMF and NomadNet addresses (click to copy). **Export...** saves the identity file (a .txt name = base32 text), **Copy base32** puts it in the clipboard: keep both private. **Import...** (file) and **Paste** take raw, hex, base32 or base64; **New** makes a fresh one. Each asks first, saves the old identity in `identity_backups` next to it and restarts the station: new Call ID and addresses, announce stamps made again (a few minutes, in the background).
+- **Settings**: station name, **Transmission name** (show or playlist on air, changed live: players, status replies, page and chat see `NAME | track`; empty or **Off** = just the track; terminal and LXMF: `show TEXT`, `show off`), **Hide titles** (players, status replies, `!now`, LXMF and the page show only the transmission name, `!last` and `!top` too; with no transmission name `!now` and `!last` give no answer, the tab warns; `hide on|off`), quality, announce on air and every N minutes (20 at least), go on air at start. One announce every 10 minutes at most, Announce now included: one asked sooner waits for the 10 minutes and goes out if the station is still on air. Stop asks for confirmation, then sends no announce. **Next track now** (after Stop) skips to the next track of the folder on air, like the one in Playlist: it asks first when **Ask before changing** is on. **Restart** (last button) asks too, then opens the station again without a new announce: listeners are back in a few seconds. **LXMF**: autoresponder and subscriber messages on or off, LXMF address announced every N hours (1 at least, default 3), admin commands by message on or off. **Identity**: Call ID, LXST, LXMF and NomadNet addresses (click to copy). **Export...** saves the identity file (a .txt name = base32 text), **Copy base32** puts it in the clipboard: keep both private. **Import...** (file) and **Paste** take raw, hex, base32 or base64; **New** makes a fresh one. Each asks first, saves the old identity in `identity_backups` next to it and restarts the station: new Call ID and addresses, announce stamps made again (a few minutes, in the background).
 - **Replies**: two sections. **LXMF messages**: what the station answers to each command (help, info, status, subscribe, unsubscribe, any other message, the on-air message). **RRC chat room**: the answers to the room commands and the lines the station writes there (now playing, listener tuned in with `{who}`, on air, restarting, off air), one line each. Placeholders like `{name}`, `{listeners}`, `{now_playing}` are filled when sent; `{page}` adds the NomadNet page line while the node is on. Empty or **Default** = the built-in text. `link` and `!link` are fixed: they always send the addresses and the link to this repo. Saved in `storage/replies.json`, used by the terminal server too (`reply rrc_now TEXT`).
 - **NomadNet**: a page that presents the station, header and footer centred (or all of it, **Centre the whole page**): the name in big coloured letters (8 colour sets), Radio status with ON AIR or OFF AIR, the track, listeners, your About text, how to listen (Call ID, players, LXMF link, the RRC chat room and hub if on, **RRC chat** to hide it, a link to the page itself), the stats (most played only if you tick it) and the GitHub links, visits today and in all at the bottom. Pick the interfaces of your Reticulum config to list (hosts the station connects to, TCP server with its public address, RNode with its radio settings) so listeners can reach the station in one hop. **Serve the station page as a NomadNet node**: a node on the station identity, page made fresh at each visit (30 a minute at most); announced every 360 minutes by default (60 at least), on air or not, one more stamp at the first start (made in the background, the tab shows it, then the node announces once). **Node name**: empty = the station name in capitals. **Also write it to a file**: a .mu every minute for a NomadNet node of yours. **Preview** shows it, **Edit page...** lets you write your own (ASCII header, anything): placeholders like `{now}` or `{listeners}` keep it live, saved in `storage/page.mu`; **Use the automatic page** goes back. Terminal and LXMF: `page` commands (`help` lists them).
 - **Stats**: this run and all time: running and on-air time, listens, different listeners, peak, listening time, radio-lxst players and phones, tracks played, data sent, subscribes, messages, plus the most played tracks (**Clear most played** starts them again from zero, here and on the page) and the **Top listeners** under them (listening time, all time, only listeners who sent a name: the same list as `!toplisteners` in the room). Saved every minute in `storage/stats.json`, counts only (listeners are told apart by a salted hash, no names). The same table with `--stats` or `stats` at the `--ctl` prompt; with the GUI station running `--stats` shows the all-time totals of the last save.
@@ -276,7 +304,8 @@ Server:
 
 Player:
 - Double click a station to listen. Click the ☆ at the start of a row (or right click > Add to favourites) to star a station: favourites stay at the top of the list. **Refresh** asks the stations for their state now. **Quality** is what the station streams (High = 60 ms packets, Steady = 120 ms); on the station you listen to, **Receiving** shows what you get (Opus profile, packet length) and **kbit/s** the rate, like the station Listeners tab. "Play last station at start" resumes on launch. **Next** and **Random** switch to another station on air (Next goes by name, never the one playing). **Mute** silences the audio and keeps the station connected. **Restart** closes the player and opens it again the same way it was started. Double click the volume slider for 0 dB (the mark under it). **Save station** puts the Call ID typed in the list without listening (a station seen on a map whose announce never reached you): its name and state are asked at once. **My stats** (today and all time, in `storage/my_stats.json`, never track titles): listening time, listens, longest listen, tracks heard (a count), stations listened and seen, audio dropouts, and the stations you listen to most. "Retry on hang up" (on by default, `--reconnect` in the terminal player) tries 3 times when the station closes the call (at once if it announces again), then shows it offline.
-- Buffer: more seconds = fewer dropouts on slow paths. **DROPS** counts the times the buffer ran empty (network); **CARD** the times the sound card ran dry with audio still in the buffer (PC too busy).
+- Buffer: more seconds = fewer dropouts on slow paths. **DROPS** counts the times the buffer ran empty (network); **CARD** the times the sound card ran dry with audio still in the buffer (PC too busy). From 0.9 stations, a packet lost on the way (LoRa, a busy link) is filled by the Opus decoder, so the buffer keeps its size instead of shrinking; the Log counts them as lost packets filled.
+- **Leveler** (next to buffer, on by default; `--leveler` in the terminal player): every station at about the same loudness (-16 LUFS, at most 12 dB up or down, slow, never into the peaks of the last seconds).
 - Your name: sent to the station inside the call, shown in its listener list. Empty = `Radio-LXST Client #xxxx` (start of your identity hash).
 - **RRC Chat**: when the station you listen to has a chat room, the tab shows "NAME chats in #room on the hub ..." with **Join**: press it to enter the room. The player never joins by itself, at start the chat is off (hub and room stay saved). **Chat on RRC** with a hub and a room of your choice works for any other room. **Nick**: empty = Your name. Who is in the room and how many are on the right, write below and press Enter (`/` = hub command). **Text size** as in the station (11 by default). Same identity as the player, needs `cbor2`.
 - **LXMF Commands**: pick a station and press help, info, status, link, subscribe or unsubscribe; the replies show below. They go over LXMF from the player identity (its LXMF address is at the bottom of the window, click to copy: the one a station adds with Set admin) to the station's LXMF address, shown in the list. On-air messages reach the player while it is open: they show in the status bar and the Log for a while, and in LXMF Commands. The tab and the Sub column of Stations show if you are subscribed. **Clear** empties only the replies shown, the subscription stays (`storage/subscriptions.json`). The first start makes the announce stamp of the player's LXMF address in the background (STAMP on the display, a few minutes, once): the command buttons are grey until then. **Announce** (next to Clear) sends the player's LXMF announce, so stations learn its key: once every 10 minutes at most. **Admin**: a station that adds your player address with Set admin tells it so, and an Admin row shows at the bottom for that station: type a command or pick one with **Commands** (the list covers the replies, Esc closes it; a word in capitals, like TEXT or TRACK, is selected to type over), then Enter or Send.
@@ -341,6 +370,35 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 - The caller's microphone is ignored.
 
 ## Changes
+
+- 0.9: Needs RNS 1.6.2.
+- 0.9: Added theme editor.
+- 0.9: Copy and Paste themes as text.
+- 0.9: Window size and place remembered.
+- 0.9: Waveforms cached, lighter restart.
+- 0.9: Added scheduled shows.
+- 0.9: Added Hide titles.
+- 0.9: Added player Leveler.
+- 0.9: Lost packets filled, steady buffer.
+- 0.9: Chat room in the link reply.
+- 0.9: Added Android player APK.
+- 0.9: Fixed choppy audio on slow devices.
+- 0.9: Fixed player start with window off screen.
+- 0.9: Fixed big cut text on high DPI screens.
+- 0.9: Switch now always visible in the remote.
+- 0.9: Added UI size.
+- 0.9: Fixed restart while preparing stamps.
+- 0.9: Added + Jingle in the playlist.
+- 0.9: Jingles are draggable playlist tracks.
+- 0.9: Added timed jingles on streams.
+- 0.9: Wide Track column in the playlist.
+- 0.9: Full title on hover in the playlist.
+- 0.9: Fixed tracks moved by column drag.
+- 0.9: Added lyrics in the player.
+- 0.9: Lyrics translation under each line.
+- 0.9: Lyrics in display and window.
+
+<details><summary>0.8</summary>
 
 - 0.8: Added admin commands by LXMF.
 - 0.8: Output tab is now Settings.
@@ -448,6 +506,11 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 - 0.8: Admins marked in Listeners.
 - 0.8: confirm on|off from --ctl.
 - 0.8: Apostrophes in name, show, chat say and topic.
+
+</details>
+
+<details><summary>0.7</summary>
+
 - 0.7: Added terminal station control.
 - 0.7: Terminal station starts without a source.
 - 0.7: Fixed silent audio in Columba.
@@ -482,6 +545,10 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 - 0.7: Fixed missing button icons on Linux.
 - 0.7: Fixed empty station version while listening.
 - 0.7: Added favourite stations.
+
+</details>
+
+<details><summary>0.6</summary>
 
 - 0.6: Folder reads subfolders.
 - 0.6: Added fade, crossfade, gap removal.
@@ -527,6 +594,10 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 - 0.6: Beatmix not fooled by off-beat bass.
 - 0.6: Smoother beatmix fades.
 
+</details>
+
+<details><summary>0.5</summary>
+
 - 0.5: Added update check on GitHub.
 - 0.5: Added About tab and version in title.
 - 0.5: Shows lost RNS shared instance.
@@ -536,6 +607,10 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 - 0.5: Client log shows the LXMF address.
 - 0.5: Added client Announce button.
 - 0.5: Clear keeps subscriptions.
+
+</details>
+
+<details><summary>0.4</summary>
 
 - 0.4: Added LXMF autoresponder.
 - 0.4: Added subscribe for on-air messages.
@@ -554,6 +629,10 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 - 0.4: Held announces sent after the gap.
 - 0.4: Station state by request, not in announces.
 
+</details>
+
+<details><summary>0.3</summary>
+
 - 0.3: Added MON local monitor.
 - 0.3: Added dB scale and ceiling line on meters.
 - 0.3: Added stamp preparation before going on air.
@@ -566,12 +645,24 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 - 0.3: Fixed crash when switching stations.
 - 0.3: "Live streaming" for streams and line input.
 - 0.3: Client log file in storage.
+
+</details>
+
+<details><summary>0.2</summary>
+
 - 0.2: Added line input source (mic, sound card, VB-Cable, loopback).
+
+</details>
+
+<details><summary>0.1</summary>
+
 - 0.1: First release.
+
+</details>
 
 ## Files
 
-`radio_lxst.py` station engine and terminal station, `station_lxmf.py` station messages, `radio_gui.py` station window, `station_ctl.py` terminal control and commands, `station_stats.py` statistics, `station_page.py` NomadNet page, `station_rrc.py` station RRC chat, `station_remote.py` remote control server, `remote_gui.py` remote control window, `master.py` and `master_tab.py` MASTER OUT, `radio_client.py` player engine and terminal player, `client_lxmf.py` player commands, `radio_client_gui.py` player window, `player_rrc.py` player RRC chat, `listener_stats.py` player My stats, `ui_common.py` shared look, `update_check.py` new version check, `bpm.py` BPM detection, `rns_watch.py` shared instance watch, `icons/` window icons, `docs/` install guides.
+`radio_lxst.py` station engine and terminal station, `station_lxmf.py` station messages, `radio_gui.py` station window, `station_ctl.py` terminal control and commands, `station_stats.py` statistics, `station_page.py` NomadNet page, `station_rrc.py` station RRC chat, `station_remote.py` remote control server, `remote_gui.py` remote control window, `master.py` and `master_tab.py` MASTER OUT, `radio_client.py` player engine and terminal player, `client_lxmf.py` player commands, `radio_client_gui.py` player window, `player_rrc.py` player RRC chat, `listener_stats.py` player My stats, `lyrics.py` and `lyrics_gui.py` player lyrics, `ui_common.py` shared look, `update_check.py` new version check, `bpm.py` BPM detection, `rns_watch.py` shared instance watch, `icons/` window icons, `docs/` install guides.
 
 Settings are saved next to the scripts (`settings.json`, `client_settings.json`), identities and the station list in `storage/`. The player GUI also writes `storage/client.log` (and `client_crash.log` if it ever crashes). Run one server per identity. Only one player at a time can use the same `storage/` folder: a second one (window or terminal) says so and does not start.
 

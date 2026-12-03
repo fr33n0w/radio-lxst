@@ -185,6 +185,7 @@ class Conn:
                     self.pl_key = None
                 if "jingles" in pl:
                     self.jg_key = pl.get("jk")
+            r["_rtt"], r["_rx"] = time.time() - t0, time.monotonic()  # to place what is on air now
             self.q.put(("state", r))
             for cid, good, lines in r.get("res") or ():
                 with self.lock:
@@ -271,6 +272,7 @@ class RemoteApp:
         self.ident_path = ident_path or player_identity()
         self.r = _load(REMOTE_FILE)
         U.apply_theme(self.r.get("theme") or U.theme_from(settings_path))
+        U.UI_SIZE = U.ui_size_from(self.r.get("ui_size"))
         U.EFFECTS = bool(self.r.get("effects", True))
         self.q = queue.Queue()
         self.conn = None
@@ -309,6 +311,7 @@ class RemoteApp:
         self.master_s = None     # the station's master settings, MASTER OUT tab open
         self._ms_new = False
         self.mon = None          # radio_client.Client of MONITOR, made at the first click
+        self.mon_delay = None    # s the MONITOR audio comes after the station (smoothed)
         self.pl_data = None      # the station's list rows, kept for a theme change
         self.pl_meta = None
         self.pl_jg = []          # jingle rows from the station: [after track index, name, on air]
@@ -326,7 +329,8 @@ class RemoteApp:
         self.my_lxmf = RNS.Destination.hash(self.identity, "lxmf", "delivery").hex()
         self._build()
         geo = self.r.get("geometry")
-        root.geometry(geo if isinstance(geo, str) and geo else "1100x760")
+        U.restore_geometry(root, geo if isinstance(geo, str) else "", self.r.get("zoomed"), "1100x760")
+        U.track_geometry(root, self._geometry_changed)
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self._out(f"radio-lxst remote {rl.__version__}, admin address of this window: {self.my_lxmf}")
         self._out(f"on the station: radio_lxst.py --ctl admin add {self.my_lxmf}")
@@ -336,6 +340,12 @@ class RemoteApp:
         self._update()
 
     # settings of this window
+    def _geometry_changed(self, geo, zoomed):
+        self.r["zoomed"] = zoomed
+        if geo:
+            self.r["geometry"] = geo
+        self._save()
+
     def _save(self):
         try:
             with open(REMOTE_FILE, "w", encoding="utf-8") as f:
@@ -366,8 +376,16 @@ class RemoteApp:
         self.me = tk.Label(top, text=f"admin address {self.my_lxmf}", bg=U.BG, fg=U.DIM, font=U.UI_FONT, cursor="hand2")
         self.me.pack(side="left", padx=(16, 0))
         self.me.bind("<Button-1>", lambda e: self.copied("admin address", self.my_lxmf))
+        self.v_size = tk.StringVar(value=U.UI_SIZE)
+        sz = ttk.Combobox(top, textvariable=self.v_size, values=list(U.UI_SIZES), width=5, state="readonly")
+        sz.pack(side="right")
+        sz.bind("<<ComboboxSelected>>", lambda e: self._size_pick(self.v_size.get()))
+        tk.Label(top, text="UI size", bg=U.BG, fg=U.DIM, font=U.UI_FONT).pack(side="right", padx=(12, 4))
         self.v_theme = tk.StringVar(value=U.THEME)
+        ttk.Button(top, text="Edit", width=5, command=lambda: U.theme_editor(
+            self.root, lambda n: self.root.after_idle(self._retheme, n))).pack(side="right", padx=(4, 0))
         cb = ttk.Combobox(top, textvariable=self.v_theme, values=list(U.THEMES), width=14, state="readonly")
+        cb.configure(postcommand=lambda: cb.configure(values=U.theme_names()))
         cb.pack(side="right")
         cb.bind("<<ComboboxSelected>>", lambda e: self.root.after_idle(self._retheme, self.v_theme.get()))
         tk.Label(top, text="Theme", bg=U.BG, fg=U.DIM, font=U.UI_FONT).pack(side="right", padx=(12, 4))
@@ -396,7 +414,7 @@ class RemoteApp:
 
         wrap = tk.Frame(r, bg=U.EDGE, padx=2, pady=2)
         wrap.pack(fill="x", padx=8, pady=6)
-        self.lcd = tk.Canvas(wrap, height=self._lcd_h(), bg=U.LCD_BG, highlightthickness=0)
+        self.lcd = tk.Canvas(wrap, height=U.px(self._lcd_h()), bg=U.LCD_BG, highlightthickness=0)
         self.lcd.pack(fill="x")
         self.lcd.wide = True
         self.lcd.bind("<Configure>", lambda e: self._draw_lcd())
@@ -431,7 +449,7 @@ class RemoteApp:
             b.pack(side="left", padx=(0, 6))
         self.b_ann.configure(text="Announce in 00:00")
         bar.update_idletasks()
-        r.minsize(max(720, bar.winfo_reqwidth() + 16), 560)
+        r.minsize(max(U.px(720), bar.winfo_reqwidth() + 16), U.px(560))
         self.b_ann.configure(text="Announce now")
         self.ask_row = tk.Frame(r, bg=U.BG)
         self.ask_lbl = tk.Label(self.ask_row, text="", bg=U.BG, fg=U.AMBER, font=U.UI_FONT)
@@ -491,7 +509,10 @@ class RemoteApp:
         nb.add(self._tab_playlist(nb), text="Playlist")
         nb.add(self._tab_settings(nb), text="Settings")
         nb.add(self._tab_replies(nb), text="Replies")
-        nb.add(self._tab_page(nb), text="NomadNet")
+        outer, inner = self._scroll_box(nb)  # tall tab: scrolls in a short window (big UI size)
+        self.page_sb = self.scroll_sb
+        self._tab_page(inner).pack(fill="both", expand=True)
+        nb.add(outer, text="NomadNet")
         nb.add(self._tab_stats(nb), text="Stats")
         nb.add(self._tab_console(nb), text="Console")
         f = ttk.Frame(nb, padding=4)
@@ -735,14 +756,18 @@ class RemoteApp:
     # Input: the source set on the station, switched on air with Switch now
     def _tab_input(self, nb):
         import station_ctl as ctl
-        f = ttk.Frame(nb, padding=10)
+        outer = ttk.Frame(nb, padding=(10, 8))
+        row = ttk.Frame(outer)  # Switch now always at the bottom: a short window cuts the rows above, not it
+        row.pack(side="bottom", fill="x", pady=(4, 0))
+        f = ttk.Frame(outer)
+        f.pack(side="top", fill="both", expand=True)
         v = self.in_vars = {
             "mode": tk.StringVar(), "url": tk.StringVar(), "folder": tk.StringVar(), "input_device": tk.StringVar(),
             "shuffle": tk.BooleanVar(), "fade_on": tk.BooleanVar(), "fade_s": tk.StringVar(),
             "mix_on": tk.BooleanVar(), "mix_s": tk.StringVar(), "trim_silence": tk.BooleanVar(),
             "beat_on": tk.BooleanVar(), "beat_n": tk.StringVar(), "loop_out": tk.BooleanVar(),
             "loop_in": tk.BooleanVar(), "loop_n": tk.StringVar(), "loop_times": tk.StringVar(),
-            "jingle_on": tk.BooleanVar(), "jingle_every": tk.StringVar(), "jingle_order": tk.StringVar(),
+            "jingle_on": tk.BooleanVar(), "jingle_every": tk.StringVar(), "jingle_min": tk.StringVar(), "jingle_order": tk.StringVar(),
             "jingle_show": tk.BooleanVar(), "jingle_folder": tk.StringVar()}
 
         ttk.Radiobutton(f, text="Existing stream (Icecast, Shoutcast, Zeno, any http audio)",
@@ -783,17 +808,20 @@ class RemoteApp:
                           "applies from the next track",
                   style="Dim.TLabel").grid(row=7, column=0, columnspan=3, sticky="w", padx=(20, 0))
         jg = ttk.Frame(f)
-        jg.grid(row=8, column=0, columnspan=3, sticky="w", padx=(20, 0), pady=(6, 2))
+        jg.grid(row=8, column=0, columnspan=2, sticky="we", padx=(20, 6), pady=(6, 2))
         ttk.Checkbutton(jg, text="Jingles every", variable=v["jingle_on"]).pack(side="left")
         ttk.Spinbox(jg, from_=1, to=99, increment=1, width=3, textvariable=v["jingle_every"]).pack(side="left", padx=(4, 2))
-        ttk.Label(jg, text="tracks", style="Dim.TLabel").pack(side="left", padx=(0, 14))
+        ttk.Label(jg, text="tracks or", style="Dim.TLabel").pack(side="left", padx=(0, 4))
+        ttk.Spinbox(jg, from_=1, to=240, increment=5, width=4, textvariable=v["jingle_min"]).pack(side="left", padx=(0, 2))
+        ttk.Label(jg, text="min stream", style="Dim.TLabel").pack(side="left", padx=(0, 14))
         ttk.Radiobutton(jg, text="By name", variable=v["jingle_order"], value="name").pack(side="left")
         ttk.Radiobutton(jg, text="Random", variable=v["jingle_order"], value="random").pack(side="left", padx=(8, 14))
         ttk.Checkbutton(jg, text="Show in playlist", variable=v["jingle_show"]).pack(side="left")
-        ttk.Entry(f, textvariable=v["jingle_folder"], width=50).grid(row=9, column=0, columnspan=2, sticky="we",
-                                                                    padx=(20, 6), pady=2)
+        # jingle folder on the same row: under the display the tab has no room for one more
+        ttk.Label(jg, text="folder", style="Dim.TLabel").pack(side="left", padx=(14, 4))
+        ttk.Entry(jg, textvariable=v["jingle_folder"], width=24).pack(side="left", fill="x", expand=True)
         self.in_jg_info = ttk.Label(f, text="jingle folder on the station", style="Dim.TLabel")
-        self.in_jg_info.grid(row=9, column=2, sticky="w")
+        self.in_jg_info.grid(row=8, column=2, sticky="w", pady=(6, 2))
         ttk.Radiobutton(f, text="Line input (mic, sound card, VB-Cable, SDR app, Loopback = what the PC plays)",
                         variable=v["mode"], value="line").grid(row=10, column=0, columnspan=3, sticky="w", pady=(6, 0))
         self.in_dev_cb = ttk.Combobox(f, textvariable=v["input_device"], width=50, state="readonly",
@@ -801,19 +829,17 @@ class RemoteApp:
         self.in_dev_cb.grid(row=11, column=0, columnspan=2, sticky="we", padx=(20, 6), pady=2)
         self.in_dev_cb.bind("<<ComboboxSelected>>", lambda e: v["mode"].set("line"))
         ttk.Button(f, text="Refresh", command=self._inputs_ask).grid(row=11, column=2, sticky="w")
-        row = ttk.Frame(f)  # one row: the window has the display above the tabs
-        row.grid(row=12, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.b_in_switch = ttk.Button(row, text="Switch now", style="Air.TButton", command=self._in_switch)
         self.b_in_switch.pack(side="left")
         self.in_info = ttk.Label(row, text="", style="Dim.TLabel", justify="left")
         self.in_info.pack(side="left", padx=(10, 0))
         f.columnconfigure(1, weight=1)
         for k, var in v.items():
-            typed = k in ("url", "fade_s", "mix_s", "jingle_every", "jingle_folder")
+            typed = k in ("url", "fade_s", "mix_s", "jingle_every", "jingle_min", "jingle_folder")
             var.trace_add("write", lambda *a, k=k, typed=typed: self._in_moved(k, typed))
         if self.input_s is not None:
             self._sync_vars(v, self.input_s, None)
-        return f
+        return outer
 
     def _in_moved(self, key, typed):
         if self._ch_syncing:
@@ -873,6 +899,9 @@ class RemoteApp:
             n = v["jingle_every"].get().strip()
             if n.isdigit() and 1 <= int(n) <= 99 and n != str(s.get("jingle_every")):
                 out.append(f"jingles every {n}")
+            m = v["jingle_min"].get().strip()
+            if "jingle_min" in s and m.isdigit() and 1 <= int(m) <= 240 and m != str(s.get("jingle_min")):
+                out.append(f"jingles minutes {m}")
             if v["jingle_order"].get() in rl.JINGLE_ORDERS and v["jingle_order"].get() != s.get("jingle_order"):
                 out.append(f"jingles order {v['jingle_order'].get()}")
             if v["jingle_show"].get() != bool(s.get("jingle_show", True)):
@@ -982,21 +1011,20 @@ class RemoteApp:
         t.tag_configure("jingle", foreground=U.DIM)
         self.pl_jg_drawn = None
         t.bind("<Control-a>", lambda e: (t.selection_set(t.get_children()), "break")[1])
-        sb = ttk.Scrollbar(box, orient="vertical", command=t.yview)
-        t.configure(yscrollcommand=sb.set)
         side = ttk.Frame(box)
         side.pack(side="right", fill="y", padx=(4, 0))
         for text, step in (("▲", "up"), ("▼", "down")):
             ttk.Button(side, text=text, width=3, command=lambda s=step: self._pl_move(s)).pack(fill="x", pady=(0, 4))
-        for text, cmd in (("Remove", self._pl_remove), ("Clear", self._pl_clear)):
-            ttk.Button(side, text=text, width=10, command=cmd).pack(fill="x", pady=(8 if text == "Remove" else 0, 4))
-        sb.pack(side="right", fill="y")
+        for text, cmd in (("+ Jingle", self._pl_add_jingle), ("Remove", self._pl_remove), ("Clear", self._pl_clear)):
+            ttk.Button(side, text=text, width=10, command=cmd).pack(fill="x", pady=(8 if text == "+ Jingle" else 0, 4))
+        U.auto_scrollbars(box, t)
         t.pack(side="left", fill="both", expand=True)
         t.bind("<ButtonPress-1>", self._pl_press)
         t.bind("<B1-Motion>", self._pl_motion)
         t.bind("<ButtonRelease-1>", self._pl_release)
-        U.keep_columns(t, self.r, "playlist", self._save, "track")  # after the drag bindings
-        t.bind("<Double-Button-1>", lambda e: self._pl_play_now())
+        U.keep_columns(t, self.r, "playlist", self._save, fill="track")  # after the drag bindings
+        t.bind("<Double-Button-1>", lambda e: t.identify_region(e.x, e.y) == "cell" and self._pl_play_now(), add="+")
+        U.cell_tip(t, "track")
         sort = tuple(s and (s[0], lambda k=s[1], r=s[2]: self._pl_send(f"sort {k}" + (" desc" if r else ""))) for s in
                      self.PL_SORTS)
         play = (("Play now", self._pl_play_now), ("Queue next", lambda: self._pl_send("queue", sel=True)),
@@ -1184,6 +1212,14 @@ class RemoteApp:
         if nums and self.pl_meta:
             self.send(f"move {','.join(map(str, nums))} {step}", quiet=True, order=self.pl_meta.get("order"))
 
+    def _pl_add_jingle(self):
+        nums = self._pl_nums()
+        if not nums:
+            self._pl_ask_show("Select a track, then press + Jingle again: the jingle goes after it.")
+            return
+        if self.pl_meta is not None:
+            self.send(f"jingles add {nums[-1]}", quiet=True, flash=True, order=self.pl_meta.get("order"))
+
     def _pl_remove(self):
         jrows = [self.pl_jg[int(i[1:])] for i in self.pl_tree.selection()
                  if i.startswith("j") and int(i[1:]) < len(self.pl_jg)]
@@ -1229,7 +1265,8 @@ class RemoteApp:
 
     def _pl_press(self, ev):
         row = self.pl_tree.identify_row(ev.y)
-        self._drag = None if self.pl_words or row not in self.pl_iid else row  # jingle rows stay put
+        cell = self.pl_tree.identify_region(ev.x, ev.y) == "cell"  # not a heading or a column edge
+        self._drag = None if self.pl_words or not cell or row not in self.pl_iid else row  # jingle rows stay put
         self._dragged = False
 
     def _pl_motion(self, ev):
@@ -1734,7 +1771,7 @@ class RemoteApp:
         self.rep_state = tk.Label(row, text="", bg=U.BG, fg=U.DIM, font=U.UI_FONT, anchor="w")
         self.rep_state.pack(side="left", padx=6)
         self.rep_ph = tk.Label(right, text="", bg=U.BG, fg=U.DIM, font=U.UI_FONT, anchor="w", justify="left",
-                               wraplength=520)
+                               wraplength=U.px(520))
         self.rep_ph.pack(side="bottom", fill="x", pady=(4, 0))
         self.rep_edit = tk.Text(right, bg=U.LCD_BG, fg=U.LCD, insertbackground=U.LCD, font=U.LCD_FONT, relief="flat",
                                 wrap="word", height=7, undo=True)
@@ -1936,9 +1973,14 @@ class RemoteApp:
         self.r.update(spectrum=self.v_spectrum.get(), waveform=self.v_wave.get(), effects=self.v_effects.get())
         U.EFFECTS = self.v_effects.get()
         self._save()
-        self.lcd.configure(height=self._lcd_h())
+        self.lcd.configure(height=U.px(self._lcd_h()))
         self.spectrum = U.Spectrum(rl.SAMPLE_RATE)
         self._draw_lcd()
+
+    def _size_pick(self, size):
+        if size != U.UI_SIZE:
+            self.r["ui_size"] = U.UI_SIZE = size
+            self.root.after_idle(self._retheme, U.THEME)  # same rebuild as a new theme
 
     def _retheme(self, name):
         self.r["theme"] = name
@@ -2185,8 +2227,41 @@ class RemoteApp:
         if m is None or m.state in ("idle", "ended"):
             return ""
         if m.state == "playing":
+            if self.mon_delay is not None:
+                return f"   MONITOR on: audio {self.mon_delay:.1f} s after the station (waveform follows the audio)"
+            if self.st is not None:  # live source or track change: estimate it
+                return f"   MONITOR on: audio about {self.st.get('_rtt', 0) / 2 + m.player.buffer_s:.1f} s after the station"
             return f"   MONITOR on: buffer {m.player.buffer_s:.1f} s"
         return f"   MONITOR {m.state}" + (f": {m.message}" if m.message else "")
+
+    def _on_air_now(self, snap):
+        """Position on air at the station now: last state + time since it left the station."""
+        if not snap["progress"] or self.st is None:
+            return None
+        pos, dur = snap["progress"]
+        if snap["on_air"]:
+            pos += time.monotonic() - self.st.get("_rx", time.monotonic()) + self.st.get("_rtt", 0) / 2
+        return min(pos, dur), dur
+
+    def _monitor_sync(self, snap):
+        """(position heard in the MONITOR, on-air position) of the same track, None when not comparable.
+        The heard position comes with the audio (meta tp) minus the player's buffer: it is what plays now."""
+        m = self.mon
+        if m is None or m.state != "playing":
+            self.mon_delay = None
+            return None
+        now = self._on_air_now(snap)
+        try:
+            _, heard = m.heard_track(*m.shown_meta(m.meta))
+        except Exception:
+            heard = None
+        if not now or not heard or abs(heard[1] - now[1]) > 0.5:  # another track (or a jingle) in the ears
+            return None
+        d = now[0] - heard[0]
+        if not -1.0 < d < 60.0:
+            return None
+        self.mon_delay = d if self.mon_delay is None else self.mon_delay * 0.9 + d * 0.1
+        return heard, now
 
     def _monitor_menu(self, ev):
         import radio_client as rc
@@ -2465,22 +2540,27 @@ class RemoteApp:
 
     def _on_bar(self, ev):
         sb = self._seek_bar
-        if not sb or not sb[0][0] <= ev.x <= sb[0][1]:
+        x, y = U.lcd_xy(ev)
+        if not sb or not sb[0][0] <= x <= sb[0][1]:
             return False
         by = self._bar_y()
-        return abs(ev.y - by) <= 8 or (sb[2] and WAVE_Y - WAVE_HALF - 3 <= ev.y <= by)
+        return abs(y - by) <= 8 or (sb[2] and WAVE_Y - WAVE_HALF - 3 <= y <= by)
 
     def _seek_click(self, ev):
         if not self._on_bar(ev):
             return
         (bx0, bx1), dur, _ = self._seek_bar
-        self.send(f"seek {_mmss((ev.x - bx0) / max(1, bx1 - bx0) * dur)}")
+        self.send(f"seek {_mmss((U.lcd_xy(ev)[0] - bx0) / max(1, bx1 - bx0) * dur)}")
 
     def _draw_lcd(self):
+        self._paint_lcd()
+        U.lcd_scale(self.lcd)
+
+    def _paint_lcd(self):
+        """The display at 100%: _draw_lcd grows it to the UI size."""
         c = self.lcd
         c.delete("all")
-        w = c.winfo_width() or 600
-        h = c.winfo_height() or self._lcd_h()
+        w, h = U.lcd_size(c, self._lcd_h())
         st = self.st
         if st is None:
             U.draw_theme_fx(c, w, h, False)
@@ -2527,8 +2607,7 @@ class RemoteApp:
             c.create_text(12, 44 + i * 18, text=t, anchor="w", fill=col, font=U.LCD_FONT, tags=("cid",) if i == 0 else ())
         spec = None
         if self.v_spectrum.get():
-            f = tkfont.nametofont(U.LCD_FONT)
-            x0 = 12 + max(f.measure(t) for t in lines) + 24
+            x0 = 12 + max(U.text_w(U.LCD_FONT, t) for t in lines) + 24
             keep = getattr(self, "_spec_x0", (0, 0))
             x0 = max(x0, keep[1]) if keep[0] == w else x0
             self._spec_x0 = (w, x0)
@@ -2547,6 +2626,9 @@ class RemoteApp:
                     (", on air when ready" if snap["waiting"] else ", first start only"))
             c.create_text((12 + w - 110) // 2, ty, text=band, fill=U.AMBER, font=U.LCD_BOLD)
         progress = tuple(snap["progress"]) if snap["progress"] else None
+        sync = self._monitor_sync(snap)
+        if sync:  # MONITOR on: bar and waveform show what is heard, a tick marks what is on air
+            progress = sync[0]
         bar = U.draw_progress(c, 12, w - 12, self._bar_y(), progress, on, snap["live_text"], self.tick // 2,
                               mixing=snap.get("mixing") and blink)
         wave = False
@@ -2561,6 +2643,10 @@ class RemoteApp:
             wave = self.wave.draw(c, bar[0], bar[1], WAVE_Y, WAVE_HALF, key, pos / dur if dur else 0, on,
                                   mixing=snap.get("mixing") and blink, gain=gain, marks=marks,
                                   ceiling=10 ** (snap["ceiling_db"] / 20) if snap["limiter_on"] else None)
+        if sync and bar and sync[0][1] > 0:
+            x = bar[0] + (bar[1] - bar[0]) * min(1.0, sync[1][0] / sync[1][1])
+            top = WAVE_Y - WAVE_HALF if wave else self._bar_y() - 7
+            c.create_line(x, top, x, self._bar_y() + 7, fill=U.AMBER, dash=(2, 2))
         self._seek_bar = (bar, progress[1], wave) if bar and on and progress and info["folder"] else None
         # MONITOR: a call to the station like a player, in its cell (w-102 .. w-8)
         ms = self.mon.state if self.mon is not None else "idle"
@@ -2573,7 +2659,9 @@ class RemoteApp:
 
     def quit(self):
         try:
-            self.r["geometry"] = self.root.geometry()
+            geo, self.r["zoomed"] = U.window_place(self.root)
+            if geo:
+                self.r["geometry"] = geo
             self._save()
         except Exception:
             pass

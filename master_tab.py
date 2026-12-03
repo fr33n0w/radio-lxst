@@ -33,7 +33,7 @@ def _bar(c, db, full=12):
     c.delete("all")
     if db is not None:
         w = int(c.cget("width"))
-        c.create_rectangle(w - min(w, db / full * w), 0, w, 12, fill=U.RED, width=0)
+        c.create_rectangle(w - min(w, db / full * w), 0, w, U.px(12), fill=U.RED, width=0)
 
 
 class MasterTab:
@@ -110,7 +110,7 @@ class MasterTab:
         ttk.Label(row, text="Hz").pack(side="left", padx=(3, 12))
         ttk.Label(row, text="Width").pack(side="left")
         v = self.v["master_width"] = tk.DoubleVar(value=float(self.s["master_width"]))
-        sc = ttk.Scale(row, from_=0, to=200, length=84, variable=v)
+        sc = ttk.Scale(row, from_=0, to=200, length=U.px(84), variable=v)
         sc.pack(side="left", padx=4)
         sc.bind("<Double-Button-1>", lambda e: v.set(100.0))
         self.width_lbl = tk.Label(row, text="", bg=U.PANEL, fg=U.LCD, font=U.UI_FONT, width=5, anchor="w")
@@ -138,14 +138,14 @@ class MasterTab:
             v = tk.DoubleVar(value=float(gains[i]))
             lbl = tk.Label(col, text="", bg=U.PANEL, fg=U.LCD, font=U.UI_FONT, width=5)
             lbl.pack()
-            sc = ttk.Scale(col, from_=mastering.EQ_RANGE, to=-mastering.EQ_RANGE, orient="vertical", length=58, variable=v)
+            sc = ttk.Scale(col, from_=mastering.EQ_RANGE, to=-mastering.EQ_RANGE, orient="vertical", length=U.px(58), variable=v)
             sc.pack()
             sc.bind("<Double-Button-1>", lambda e, v=v: v.set(0.0))
             ttk.Label(col, text=name, style="Dim.TLabel").pack()
             v.trace_add("write", lambda *a: self._band_moved())
             self.v_bands.append(v)
             self.band_lbl.append(lbl)
-        self.curve = tk.Canvas(p, width=CURVE_W, height=CURVE_H, bg=U.LCD_BG, highlightthickness=1,
+        self.curve = tk.Canvas(p, width=U.px(CURVE_W), height=U.px(CURVE_H), bg=U.LCD_BG, highlightthickness=1,
                                highlightbackground=U.EDGE)
         self.curve.pack(anchor="w", pady=(4, 0))
         self._band_labels()
@@ -224,7 +224,7 @@ class MasterTab:
             ttk.Label(cells, text=name).grid(row=0, column=3 * i, sticky="w", padx=(0 if i == 0 else 12, 4))
             self._spin(cells, key, lo, hi, inc, 5).grid(row=0, column=3 * i + 1)
             ttk.Label(cells, text=unit, style="Dim.TLabel").grid(row=0, column=3 * i + 2, sticky="w", padx=(3, 0))
-        self.gr = tk.Canvas(self.one, width=300, height=10, bg=U.LCD_BG, highlightthickness=1, highlightbackground=U.EDGE)
+        self.gr = tk.Canvas(self.one, width=U.px(300), height=U.px(10), bg=U.LCD_BG, highlightthickness=1, highlightbackground=U.EDGE)
         self.gr.pack(anchor="w", pady=(4, 0))
         # three bands
         self.three = ttk.Frame(self.comp_box)
@@ -243,7 +243,7 @@ class MasterTab:
                 self._spin(g, None, lo, hi, inc, 5, var=v).grid(row=b + 1, column=c + 1, sticky="w", padx=(0, 8), pady=1)
                 vs.append(v)
             self.v_mb.append(vs)
-            gr = tk.Canvas(g, width=GR_W, height=10, bg=U.LCD_BG, highlightthickness=1, highlightbackground=U.EDGE)
+            gr = tk.Canvas(g, width=U.px(GR_W), height=U.px(10), bg=U.LCD_BG, highlightthickness=1, highlightbackground=U.EDGE)
             gr.grid(row=b + 1, column=4, sticky="w")
             self.mb_gr.append(gr)
         # times: both modes
@@ -263,7 +263,7 @@ class MasterTab:
         ttk.Checkbutton(row, text="Saturator", variable=self._var("master_sat_on", tk.BooleanVar)).pack(side="left")
         ttk.Label(row, text="drive").pack(side="left", padx=(16, 4))
         v = self.v["master_sat_drive"] = tk.DoubleVar(value=float(self.s["master_sat_drive"]))
-        ttk.Scale(row, from_=0, to=100, length=160, variable=v).pack(side="left")
+        ttk.Scale(row, from_=0, to=100, length=U.px(160), variable=v).pack(side="left")
         self.sat_lbl = tk.Label(row, text="", bg=U.PANEL, fg=U.LCD, font=U.UI_FONT, width=4)
         self.sat_lbl.pack(side="left", padx=(6, 0))
 
@@ -501,7 +501,8 @@ class MasterTab:
         for x, y in zip(xs, np.clip(d, -15, 15)):
             pts += [float(x), db(float(y))]
         active = eq_on or self.v["master_low_cut"].get() or self.v["master_high_cut"].get()
-        c.create_line(*pts, fill=U.LCD if active else U.LCD_DIM, width=2)
+        c.create_line(*pts, fill=U.LCD if active else U.LCD_DIM, width=U.px(2))
+        U.lcd_scale(c)  # drawn at 100%
 
     def tick(self, snap):
         m = snap.get("master") or {}

@@ -21,6 +21,7 @@ import bpm as bpmdet
 import master as mastering
 import station_lxmf as sl
 import station_stats
+import station_schedule as sched
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CTL_SOCK = "ctl.sock"
@@ -29,14 +30,14 @@ LOG_KEEP = 1000
 BEAT_CHOICES = (8, 16, 32, 64, 128)
 # station settings, same keys as the GUI settings.json
 DEFAULTS = {
-    "name": "radio-lxst", "show_name": "", "mode": "url", "url": "", "folder": "", "shuffle": False, "input_device": "",
+    "name": "radio-lxst", "show_name": "", "hide_titles": False, "mode": "url", "url": "", "folder": "", "shuffle": False, "input_device": "",
     "frame_ms": 60, "announce_on_start": True, "announce_every_min": 120,
     "identity": os.path.join(HERE, "storage", "identity"), "rnsconfig": "", "auto_start": False,
     "gain_db": 0.0, "limiter_on": True, "limiter_ceiling_db": -2.0, "monitor_device": "",
     "lxmf_on": True, "lxmf_every_h": 3, "lxmf_admin": True, "slots": 0, "remote_shutdown": False,
     "fade_on": False, "fade_s": 3, "mix_on": False, "mix_s": 5, "trim_silence": False, "beat_on": False, "beat_n": 32,
     "loop_out": False, "loop_in": False, "loop_n": 8, "loop_times": 4,
-    "jingle_on": False, "jingle_folder": "", "jingle_every": 4, "jingle_order": "name", "jingle_show": True,
+    "jingle_on": False, "jingle_folder": "", "jingle_every": 4, "jingle_min": 30, "jingle_order": "name", "jingle_show": True,
     "confirm_play": False, "phone_60": True, "norm_on": False, "norm_lufs": -14,
     "page_node": False, "page_name": "", "page_file_on": False, "page_file": "", "page_about": "", "page_custom": False,
     "page_colors": "Sunset", "page_stats": True, "page_top": False, "page_chat": True, "page_center_all": False, "page_ifaces": {}, "page_announce_min": 360,
@@ -93,8 +94,10 @@ Folder options (from the next track)
   jingles                    settings and the next one to play
   jingles on|off   jingles every N (1-99 tracks)   jingles order name|random
   jingles folder PATH        audio files played between the tracks (read again as they change)
-  jingles show on|off        rows for them in the playlist view, or a clean list
-  jingles remove N           skip the next jingle after track N (0 = before the first)
+  jingles show on|off        in the list as tracks (numbered, moved like them), or a clean list
+  jingles remove N           take out the jingle after track N, or skip the next one there
+  jingles add N              a jingle at random from the folder after track N, in the list
+  jingles minutes N          stream URL: a jingle every N minutes (1-240), the stream goes down under it
 Playlist (TRACKS = numbers from list, 3-7, 2,5,9 or part of a name)
   list [FROM [COUNT]]        tracks, > = on air, ~ = mixing, * = played since start
   find TEXT                  tracks with TEXT in the name
@@ -113,9 +116,15 @@ Playlist (TRACKS = numbers from list, 3-7, 2,5,9 or part of a name)
   bpm TRACKS                 analyse the BPM again
   rescan                     read the folder again
   confirm on|off             ask before Play now / Next track changes the track on air (GUI)
+Schedule (shows at set times, while on air)
+  schedule                   the list and what is on / next
+  schedule add DAYS HH:MM END PATH [SHOW NAME]   DAYS daily|mon-fri|sat-sun|mon,wed,...;
+                             END HH:MM or "end" (when the file / every track of the folder has played)
+  schedule remove|on|off N   schedule now N (start it now)   schedule stop (back to the station source)
 Output
   volume DB (-24..12)   limiter on|off   ceiling DB (-12..0)   normalize on|off|LUFS (-18..-8)
   show TEXT | show off       transmission name, before the track: "SHOW | track" (live)
+  hide on|off                hide titles: listeners, chat, LXMF see only the show name
   name TEXT   slots N (0 = no limit)   quality steady|high (live)   phone60 on|off
   announce start on|off   announce every MIN (0 = off, min 20)   autostart on|off (GUI)
   lxmf on|off   lxmf every HOURS   lxmf admin on|off (commands by message from the admins)
@@ -172,7 +181,7 @@ Replies (LXMF autoresponder and RRC room lines)
 
 READ_ONLY = {"help", "status", "id", "listeners", "log", "list", "find", "added", "inputs", "outputs", "replies", "folders",
              "version", "banned"}
-READ_ONLY_BARE = {"stats", "source", "volume", "name", "show", "transmission", "admin", "page", "chat", "master",
+READ_ONLY_BARE = {"stats", "source", "volume", "name", "show", "hide", "schedule", "transmission", "admin", "page", "chat", "master",
                   "remote"}  # read only without arguments
 # not by LXMF: quitting, paths on the station's disk, who is admin
 REMOTE_BLOCKED = {"shutdown", "save", "add", "import", "unadd", "admin", "set_admin", "identity", "remote"}
@@ -181,11 +190,11 @@ STREAMS = {"watch", "follow", "audiocheck"}  # keep sending until Enter: termina
 
 
 HELP_KEYS = {"station": "Station", "source": "Source", "folder": "Folder", "playlist": "Playlist",
-             "output": "Output", "master": "Master", "page": "NomadNet", "nomadnet": "NomadNet",
+             "output": "Output", "schedule": "Schedule", "master": "Master", "page": "NomadNet", "nomadnet": "NomadNet",
              "chat": "RRC", "rrc": "RRC", "replies": "Replies", "reply": "Replies"}
 HELP_INDEX = ("Station commands by LXMF (admin), one section at a time:\n"
               "  help station   help source   help folder   help playlist   help output\n"
-              "  help master   help page   help chat   help replies\n"
+              "  help schedule   help master   help page   help chat   help replies\n"
               "Also: info / link / subscribe / unsubscribe")
 
 
@@ -295,6 +304,7 @@ class Station:
         self.jingles = rl.Jingles(s)  # one for every folder source: the count goes on across a switch
         self.lock = threading.RLock()
         self.stop_all = threading.Event()
+        self.schedule = sched.Scheduler(self)  # shows at set times, once the radio is set
 
     # log
     def add_log(self, line):
@@ -370,7 +380,7 @@ class Station:
         if s["mode"] == "url":
             if not s["url"].strip():
                 raise CtlError("no stream URL set: source url URL")
-            return rl.Source(url=s["url"].strip())
+            return rl.Source(url=s["url"].strip(), jingles=self.jingles)
         if s["mode"] == "line":
             if not s["input_device"].strip():
                 raise CtlError("no input device set: source input DEVICE (see inputs)")
@@ -406,6 +416,7 @@ class Station:
         rl.set_frame_ms(int(s["frame_ms"]))  # quality, live
         rl.set_phone_60(s["phone_60"])
         r.show_name = show_clean(s.get("show_name"))
+        r.hide_titles = bool(s.get("hide_titles"))
         if not r.on_air:
             r.name = s["name"] or "radio-lxst"
 
@@ -450,7 +461,8 @@ class Station:
             link_off = cmd == "shutdown" and not a and who.startswith("remote ") and self.s.get("remote_shutdown")
             if (cmd.replace("-", "_") in REMOTE_BLOCKED and (a or cmd not in REMOTE_BARE) and not link_off) \
                     or (cmd == "source" and low[:1] == ["folder"] and not self.known_folder(" ".join(a[1:]))) \
-                    or (cmd == "page" and low[:1] == ["file"] and len(a) > 1 and low[1] not in ("on", "off")):
+                    or (cmd == "page" and low[:1] == ["file"] and len(a) > 1 and low[1] not in ("on", "off")) \
+                    or (cmd == "schedule" and low[:1] == ["add"]):
                 raise CtlError(f"{line.strip()}: only from the station's terminal")
             if cmd == "lxmf" and [w for w in low if w != "admin"][:1] in (["off"], ["no"], ["0"], ["false"]):
                 raise CtlError(f"{line.strip()}: only from the station's terminal (it would cut this channel)")
@@ -479,7 +491,7 @@ class Station:
         src = r.shown_source
         if src is not None:
             out.append(f"source   {rl.source_label(src)} ({snap['source_state']})")
-            np_ = r.now_playing_text()
+            np_ = r.now_playing_text(public=False) + ("  (hidden)" if r.hide_titles else "")
             pr = snap["progress"]
             out.append(f"playing  {np_}" + (f"  {_mmss(pr[0])} / {_mmss(pr[1])}" if pr else "")
                        + ("  MIXING" if snap["mixing"] else ""))
@@ -1192,17 +1204,21 @@ class Station:
         s, jg = self.s, self.jingles
         n = len(jg.files())
         d = jg.folder()
-        head = (f"on, every {jg.every()} tracks, {jg.order()}" if s.get("jingle_on") else "off") + \
+        head = (f"on, every {jg.every()} tracks or {jg.minutes()} min on a stream, {jg.order()}" if s.get("jingle_on") else "off") + \
             f", {'shown' if s.get('jingle_show', True) else 'hidden'} in the playlist"
         where = (f"{d} ({n} file{'' if n == 1 else 's'})" if d and os.path.isdir(d) else
                  f"{d} (not found)" if d else "no folder set")
         nxt = jg.upcoming(1) if s.get("jingle_on") and n else []
         left = max(0, jg.every() - jg.count)
+        pl = self.playlist() if jg.listed() else None
+        if pl is not None:
+            hit = jg.next_listed(pl)
+            nxt, left = ([hit[0]], hit[1]) if hit else ([], 0)
         return f"{head}  folder {where}" + (f"  next: {jg.name(nxt[0])} after {left} track{'' if left == 1 else 's'}"
                                             if nxt else "")
 
     def c_jingles(self, a):
-        usage = "jingles on|off | every N (1-99) | folder PATH | order name|random | show on|off | remove N"
+        usage = "jingles on|off | every N (1-99) | folder PATH | order name|random | show on|off | remove N | add N | minutes N"
         if not a:
             return "jingles  " + self._jingles_text()
         k, rest = a[0].lower(), " ".join(a[1:]).strip()
@@ -1219,6 +1235,8 @@ class Station:
             if not os.path.isdir(path):
                 raise CtlError(f"folder not found: {path}")
             self.set(jingle_folder=path)
+        elif k in ("minutes", "min") and rest.isdigit():
+            self.set(jingle_min=int(_num(rest, 1, 240)))
         elif k == "order" and rest.lower() in rl.JINGLE_ORDERS:
             self.set(jingle_order=rest.lower())
         elif k == "show" and rest:
@@ -1233,6 +1251,16 @@ class Station:
             if err:
                 raise CtlError(err)
             return f"removed the jingle after track {n}" if n else "removed the jingle before the first track"
+        elif k == "add" and rest.isdigit():
+            pl, n = self._pl(), int(rest)
+            items = pl.items()
+            if not 1 <= n <= len(items):
+                raise CtlError(f"no track {n} (1..{len(items)})")
+            f = self.jingles.random_new(items)
+            if not f:
+                raise CtlError("no audio files in the jingle folder: jingles folder PATH first")
+            at = pl.insert_after(f, items[n - 1])
+            return f"jingle {self.jingles.name(f)} added at {at}, after {pl.rel(items[n - 1])}"
         else:
             raise CtlError(usage)
         self.jingles.version += 1
@@ -1307,10 +1335,12 @@ class Station:
         r = self.bpm.get(p) or {}
         dur = _mmss(r["dur"]) if r.get("dur") else ""
         b = f"{r['bpm']:.1f}" if r.get("bpm") else ""
-        return f"{n:>4} {mark} {pl.rel(p)}" + (f"  [{dur}" + (f" {b} BPM" if b else "") + "]" if dur or b else "")
+        return f"{n:>4} {mark} {'♪ ' if self.jingles.is_jingle(p) else ''}{pl.rel(p)}" + (f"  [{dur}" + (f" {b} BPM" if b else "") + "]" if dur or b else "")
 
     def c_list(self, a):
         pl = self._pl()
+        live = getattr(self.radio.source, "playlist", None) is pl and self.radio.on_air
+        self.jingles.plan(pl, live=live)
         items = pl.items()
         start = int(_num(a[0], 1, max(1, len(items)), int)) if a else 1
         count = int(_num(a[1], 1, 100000, int)) if len(a) > 1 else len(items)
@@ -1718,6 +1748,51 @@ class Station:
         return (f"show {show}" if show else "show off") + self.saved_note()
 
     c_transmission = c_show
+
+    def c_schedule(self, a):
+        sc = self.schedule
+        if not a:
+            with sc.lock:
+                rows = [f"{i}) {sc.label(e)}  {e['path']}" for i, e in enumerate(sc.entries, 1)]
+            return "\n".join([sc.status()] + (rows or ["(empty: schedule add ...)"]))
+        what = a[0].lower()
+        if what == "add":
+            if len(a) < 5:
+                raise CtlError("schedule add DAYS HH:MM END PATH [SHOW NAME]")
+            if not sched.show_paths(a[4]):
+                raise CtlError(f"no audio file in {a[4]}: a file, or a folder with tracks")
+            try:
+                e = sc.put({"days": a[1], "start": a[2], "end": "" if a[3].lower() == "end" else a[3],
+                            "path": a[4], "show": " ".join(a[5:])})
+            except ValueError as ex:
+                raise CtlError(str(ex))
+            return f"scheduled: {sc.label(e)}"
+        if what == "stop":
+            return sc.end_show("by command")
+        if len(a) < 2:
+            raise CtlError(f"schedule {what} N")
+        e = sc.find(" ".join(a[1:]))
+        if e is None:
+            raise CtlError(f"no show {' '.join(a[1:])} (schedule lists them)")
+        if what == "remove":
+            sc.remove(e["id"])
+            return f"removed: {sc.label(e)}"
+        if what in ("on", "off"):
+            sc.set_on(e["id"], what == "on")
+            return sc.label(e)
+        if what == "now":
+            return sc.start_show(e, "by command")
+        raise CtlError("schedule add|remove|on|off|now|stop")
+
+    def c_hide(self, a):
+        if not a:
+            return f"hide {'on' if self.radio.hide_titles else 'off'}"
+        on = a[0].lower() in ("on", "yes", "1", "true")
+        self.set(hide_titles=on)
+        self.apply_output()
+        warn = " - no show name: listeners see no title (set one with: show NAME)" \
+            if on and not self.radio.show_name else ""
+        return f"hide {'on' if on else 'off'}{warn}" + self.saved_note()
 
     def c_slots(self, a):
         n = int(_num(a[0] if a else "", 0, 99, int))

@@ -29,10 +29,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SETTINGS = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(HERE, "client_settings.json")
 # emoji on Windows; Linux often has no emoji font (empty boxes), so plain symbols there
 ICONS = {"radio": "📻"} if sys.platform == "win32" else {"radio": "♫"}  # emoji only where a font has them
-DEFAULTS = {"call_id": "", "quality": "SHQ", "volume_db": 0.0, "buffer_s": 3.0, "device": "",
+DEFAULTS = {"call_id": "", "quality": "SHQ", "volume_db": 0.0, "buffer_s": 3.0, "device": "", "leveler": True,
             "identity": os.path.join(HERE, "storage", "client_identity"), "rnsconfig": "", "autoplay": False,
             "nick": "", "reconnect": True, "spectrum": True, "waveform": False, "chat_on": False, "chat_hub": "", "chat_room": "", "chat_nick": "",
-            "chat_hubs": [], "chat_size": ui_common.CHAT_SIZE, "forget_off": True, "forget_hours": 6}
+            "chat_hubs": [], "chat_size": ui_common.CHAT_SIZE, "forget_off": True, "forget_hours": 6,
+            "lyrics": False, "lyrics_mode": "band", "lyrics_offset": 0.0}
 COLOURS = ("BG", "EDGE", "LCD", "LCD_DIM", "LCD_BG", "AMBER", "RED", "DIM")  # taken from ui_common by name
 
 
@@ -98,9 +99,10 @@ class App:
 
         root.title(f"RADIO-LXST PLAYER v{rc.__version__}")
         root.configure(bg=BG)
-        root.minsize(800, 600)
-        self._restore_geometry()
+        ui_common.UI_SIZE = ui_common.ui_size_from(self.s.get("ui_size"))
         apply_style(root)
+        root.minsize(ui_common.px(800), ui_common.px(600))
+        self._restore_geometry()
 
         RNS.Reticulum(configdir=self.s["rnsconfig"] or None, loglevel=RNS.LOG_NOTICE)
         RNS.logtimefmt = "%H:%M:%S"
@@ -119,6 +121,8 @@ class App:
         self.mystats = lstats.MyStats(os.path.join(HERE, "storage"))
         import player_rrc
         self.chat = player_rrc.PlayerChat(self.client.identity, os.path.join(HERE, "storage"), self.s, rc.__version__)
+        import lyrics_gui
+        self.lyr = lyrics_gui.LyricsUI(self, os.path.join(HERE, "storage"), rc.__version__)
         self.sel_back = ()  # station list selection kept across a theme change
         threading.Thread(target=self._start_cmds, daemon=True).start()
 
@@ -139,8 +143,16 @@ class App:
         tk.Label(top, text="  player", bg=BG, fg=DIM, font=UI_FONT).pack(side="left")
         # our name for the stations (sent in the call); empty = Radio-LXST Client #xxxx
         self.v_nick = tk.StringVar(value=self.s.get("nick", ""))
+        self.v_size = tk.StringVar(value=ui_common.UI_SIZE)
+        sz = ttk.Combobox(top, textvariable=self.v_size, values=list(ui_common.UI_SIZES), width=5, state="readonly")
+        sz.pack(side="right")
+        sz.bind("<<ComboboxSelected>>", lambda e: self._size_pick(self.v_size.get()))
+        tk.Label(top, text="UI size", bg=BG, fg=DIM, font=UI_FONT).pack(side="right", padx=(12, 4))
         self.v_theme = tk.StringVar(value=self.s.get("theme", ui_common.THEME))
+        ttk.Button(top, text="Edit", width=5, command=lambda: ui_common.theme_editor(self.root, self._theme_saved)).pack(
+            side="right", padx=(4, 0))
         cb = ttk.Combobox(top, textvariable=self.v_theme, values=list(ui_common.THEMES), width=14, state="readonly")
+        cb.configure(postcommand=lambda: cb.configure(values=ui_common.theme_names()))
         cb.pack(side="right")
         cb.bind("<<ComboboxSelected>>", lambda e: self._theme_pick(self.v_theme.get()))
         tk.Label(top, text="Theme", bg=BG, fg=DIM, font=UI_FONT).pack(side="right", padx=(12, 4))
@@ -152,6 +164,10 @@ class App:
         self.wave = getattr(self, "wave", None) or ui_common.LiveWaveform()  # kept across a theme change
         ttk.Checkbutton(top, text="Waveform", variable=self.v_wave, command=self._wave_pick,
                         style="Bar.TCheckbutton").pack(side="right", padx=(12, 0))
+        self.v_lyrics = tk.BooleanVar(value=self.lyr.on)
+        ttk.Checkbutton(top, text="Lyrics", variable=self.v_lyrics,
+                        style="Bar.TCheckbutton").pack(side="right", padx=(12, 0))
+        self.v_lyrics.trace_add("write", lambda *a: self.lyr.set_on(self.v_lyrics.get()))
         self.v_effects = tk.BooleanVar(value=bool(self.s.get("effects", True)))
         ui_common.EFFECTS = self.v_effects.get()
         ttk.Checkbutton(top, text="Effects", variable=self.v_effects, command=self._effects_pick,
@@ -161,7 +177,7 @@ class App:
 
         lcd_wrap = tk.Frame(r, bg=EDGE, padx=2, pady=2)
         lcd_wrap.pack(fill="x", padx=8, pady=6)
-        self.lcd = tk.Canvas(lcd_wrap, height=self._lcd_h(), bg=LCD_BG, highlightthickness=0)
+        self.lcd = tk.Canvas(lcd_wrap, height=ui_common.px(self._lcd_h()), bg=LCD_BG, highlightthickness=0)
         self.lcd.wide = True  # badge and VU fill their columns
         self.lcd.pack(fill="x")
 
@@ -212,6 +228,8 @@ class App:
         self.v_buf = tk.StringVar(value=str(self.s["buffer_s"]))
         ttk.Spinbox(mix, from_=0.5, to=10, increment=0.5, width=4, textvariable=self.v_buf).pack(side="left", padx=4)
         tk.Label(mix, text="s", bg=BG, fg=DIM, font=UI_FONT).pack(side="left")
+        self.v_level = tk.BooleanVar(value=bool(self.s.get("leveler", True)))
+        ttk.Checkbutton(mix, text="Leveler", variable=self.v_level).pack(side="left", padx=(12, 0))
         tk.Label(mix, text="AUDIO OUT:", bg=BG, fg=DIM, font=UI_FONT).pack(side="left", padx=(12, 0))
         self.v_dev = tk.StringVar(value=self.s["device"] or "default")
         out = ttk.Combobox(mix, textvariable=self.v_dev, values=self._devices(), width=16, state="readonly")
@@ -224,7 +242,7 @@ class App:
             vol_txt.place(relx=1, x=-w - 6, rely=0.5, anchor="e")
         out.bind("<Configure>", fit_vol, add="+")
         vbox.bind("<Configure>", fit_vol, add="+")
-        for v in (self.v_vol, self.v_buf, self.v_dev, self.v_quality, self.v_call, self.v_nick):
+        for v in (self.v_vol, self.v_buf, self.v_dev, self.v_quality, self.v_call, self.v_nick, self.v_level):
             v.trace_add("write", lambda *a: self._changed())
         self.v_quality.trace_add("write", lambda *a: self.client.set_quality(self.v_quality.get()))
         self.client.set_quality(self.v_quality.get())
@@ -245,8 +263,9 @@ class App:
         nb.add(about_tab(nb, "radio-lxst player", rc.__version__, "client"), text="About")
 
         # usage in its own label beside status, as in the station
+        # packed before the tabs: a taller display squeezes the tabs, not this row
         self.status_row = tk.Frame(r, bg=BG)
-        self.status_row.pack(fill="x", padx=10, pady=(0, 6))
+        self.status_row.pack(side="bottom", fill="x", padx=10, pady=(0, 6), before=nb)
         self.usage = tk.Label(self.status_row, text="", bg=BG, fg=DIM, font=UI_FONT)
         self.usage.pack(side="right")
         self.status = tk.Label(self.status_row, text="", bg=BG, fg=DIM, font=UI_FONT, anchor="w", cursor="hand2")
@@ -260,6 +279,8 @@ class App:
         # click on the CALL ID line of the display copies it
         self.lcd.tag_bind("cid", "<Button-1>", lambda ev: self.snap["call_id"] and
                           self.copied("Call ID", self.snap["call_id"]))
+        self.lyr.bind(self.lcd)
+        self.lyr.rebuilt()
 
     def _tab_stations(self, nb):
         f = ttk.Frame(nb, padding=6)
@@ -282,8 +303,8 @@ class App:
         self.tree.bind("<Control-c>", lambda ev: self._copy_selected())
         ui_common.keep_columns(self.tree, self.s, "stations_fit", self._changed,
                                cap={"np": 260})  # after the bindings above
-        row = ttk.Frame(f)
-        row.pack(fill="x", pady=(6, 0))
+        row = ttk.Frame(f)  # before the list: a short tab squeezes the list, not the buttons
+        row.pack(side="bottom", fill="x", pady=(6, 0), before=box)
         ttk.Button(row, text="Listen", command=lambda: self._tune_selected("Listen button")).pack(side="left")
         ttk.Button(row, text="Copy Call ID", command=self._copy_selected).pack(side="left", padx=6)
         ttk.Button(row, text="Forget", command=self._forget_selected).pack(side="left")
@@ -316,7 +337,7 @@ class App:
                 fg.pack(in_=row, side="right", padx=(0, 10))
                 row2.pack_forget()  # empty it would keep its old height: a blank row under the buttons
             elif not fits and (inline or not fg.winfo_manager()):
-                row2.pack(fill="x", after=row)
+                row2.pack(side="bottom", fill="x", before=row)
                 fg.pack(in_=row2, side="right", pady=(4, 0))
 
         fg.pack(in_=row, side="right", padx=(0, 10))
@@ -387,8 +408,8 @@ class App:
         self.ch_box.pack(fill="both", expand=True, pady=(6, 0))
         self.ch_text = self.ch_view.text
 
-        row = ttk.Frame(f)
-        row.pack(fill="x", pady=(4, 0))
+        row = ttk.Frame(f)  # before the text: a short tab squeezes the text, not the input
+        row.pack(side="bottom", fill="x", pady=(4, 0), before=self.ch_box)
         self.v_ch_say = tk.StringVar()
         entry = ttk.Entry(row, textvariable=self.v_ch_say)
         entry.pack(side="left", fill="x", expand=True)
@@ -915,6 +936,20 @@ class App:
         if name != ui_common.THEME:
             self.root.after_idle(self._retheme, name)  # not inside the combobox's own event
 
+    def _theme_saved(self, name):
+        """From the theme editor: rebuild even when it is the theme in use (its colours changed)."""
+        self.s["theme"] = name
+        self._changed()
+        self.root.after_idle(self._retheme, name)
+
+    def _size_pick(self, size):
+        self.s["ui_size"] = size
+        self._changed()
+        if size != ui_common.UI_SIZE:
+            ui_common.UI_SIZE = size
+            self.root.after_idle(self._retheme, ui_common.THEME)  # same rebuild as a new theme
+            self.root.after_idle(lambda: self.root.minsize(ui_common.px(800), ui_common.px(600)))
+
     def _retheme(self, name):
         """New colours and fonts without a restart: the widgets are made again, the call and RNS go on."""
         global BADGES
@@ -952,6 +987,7 @@ class App:
     def _changed(self):
         g = round(float(self.v_vol.get()) * 2) / 2
         self.client.player.volume_db = g
+        self.client.player.level_on = self.s["leveler"] = self.v_level.get()
         self.vol_lbl.configure(text=f"{g:+.1f} dB")
         self.s.update({"call_id": self.v_call.get().strip(), "quality": self.v_quality.get(), "volume_db": g,
                        "buffer_s": self._buf(), "device": "" if self.v_dev.get() == "default" else self.v_dev.get(),
@@ -982,32 +1018,23 @@ class App:
 
     def _restore_geometry(self):
         # last size and place; first start wide enough for the station list
-        r, g = self.root, self.s.get("geometry") or ""
+        r = self.root
         sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
-        m = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", g)
-        if m:
-            w, h, x, y = (int(v) for v in m.groups())
-            w, h = min(max(w, 800), sw), min(max(h, 600), sh)
-            # the place only if the window is still on the screen (a monitor may be gone)
-            on = -w + 120 < x < sw - 120 and 0 <= y < sh - 80
-            r.geometry(f"{w}x{h}+{x}+{y}" if on else f"{w}x{h}")
-        else:
-            r.geometry(f"{min(1250, int(sw * 0.9))}x{min(680, int(sh * 0.9))}")
-        if self.s.get("zoomed"):
-            try:
-                r.state("zoomed")
-            except tk.TclError:
-                r.attributes("-zoomed", True)  # Linux
+        ui_common.restore_geometry(r, self.s.get("geometry"), self.s.get("zoomed"),
+                                   f"{min(1250, int(sw * 0.9))}x{min(680, int(sh * 0.9))}",
+                                   (ui_common.px(800), ui_common.px(600)))
+        ui_common.track_geometry(r, self._geometry_changed)
+
+    def _geometry_changed(self, geo, zoomed):
+        kv = {"zoomed": zoomed, **({"geometry": geo} if geo else {})}
+        self.s.update(kv)
+        ui_common.merge_json(SETTINGS, kv)
 
     def _save_geometry(self):
-        r = self.root
-        try:
-            zoomed = r.state() == "zoomed" or bool(r.attributes("-zoomed"))
-        except tk.TclError:
-            zoomed = r.state() == "zoomed"
+        geo, zoomed = ui_common.window_place(self.root)
         self.s["zoomed"] = zoomed
-        if not zoomed and r.state() == "normal":
-            self.s["geometry"] = r.geometry()
+        if geo:
+            self.s["geometry"] = geo
 
     def quit(self):
         self._save_geometry()
@@ -1047,14 +1074,15 @@ class App:
 
     def _log_drops(self, s):
         """Buffer drops, sound card gaps, full buffer: in the Log when they grow (every ~6 s), not on the display."""
-        now = (s["underruns"], s["card_gaps"], s.get("overflows") or 0)
+        now = (s["underruns"], s["card_gaps"], s.get("overflows") or 0, s.get("concealed") or 0)
         old = getattr(self, "_drops", None)
         self._drops = now
         if not old or any(n < o for n, o in zip(now, old)):
             return  # first look or a new player: counters from zero
-        what = [f"{n - o} {t}" for n, o, t in zip(now, old, ("buffer drops", "sound card gaps", "full buffer")) if n > o]
+        what = [f"{n - o} {t}" for n, o, t in zip(now, old, ("buffer drops", "sound card gaps", "full buffer",
+                                                               "lost packets filled")) if n > o]
         if what:
-            self.log("Audio: " + ", ".join(what) + f" (total drops {now[0]}, card {now[1]}, full {now[2]})")
+            self.log("Audio: " + ", ".join(what) + f" (total drops {now[0]}, card {now[1]}, full {now[2]}, lost {now[3]})")
 
     def _update(self):
         try:
@@ -1077,6 +1105,7 @@ class App:
         for i in (0, 1):
             lv = max((r[1 + i] for r in rows), default=0.0) if snap["player"] == "playing" else 0.0
             self.vu[i] = lv if lv > self.vu[i] else self.vu[i] * 0.8
+        self.lyr.tick(snap)
         self._draw_lcd()
 
         if self.tick % 500 == 1:  # about once a minute, also right after the start
@@ -1151,12 +1180,19 @@ class App:
         self._changed()
 
     def _lcd_h(self):
-        return ui_common.LCD_H + (ui_common.PWAVE_EXTRA if self.v_wave.get() else 0)
+        return ui_common.LCD_H + (ui_common.PWAVE_EXTRA if self.v_wave.get() else 0) + self.lyr.band_h()
+
+    def _lyrics_layout(self):
+        """Lyrics switched or moved: display height and settings follow."""
+        if self.v_lyrics.get() != self.lyr.on:
+            self.v_lyrics.set(self.lyr.on)
+        self.lcd.configure(height=ui_common.px(self._lcd_h()))
+        self._changed()
 
     def _wave_pick(self):
         self.s["waveform"] = self.v_wave.get()
         self._changed()
-        self.lcd.configure(height=self._lcd_h())
+        self.lcd.configure(height=ui_common.px(self._lcd_h()))
 
     def _feed_wave(self, snap, rows):
         """Levels heard since the last refresh into the waveform of the track on now."""
@@ -1181,8 +1217,7 @@ class App:
             return
         if not hasattr(self, "spectrum"):
             self.spectrum = ui_common.Spectrum(rc.SAMPLE_RATE)
-        f = tkfont.nametofont(ui_common.LCD_FONT)
-        x0 = 12 + max(f.measure(t) for t in text_rows) + 24
+        x0 = 12 + max(ui_common.text_w(ui_common.LCD_FONT, t) for t in text_rows) + 24
         keep = getattr(self, "_spec_x0", (0, 0))
         x0 = max(x0, keep[1]) if keep[0] == w else x0  # no jumping when a row gets shorter
         self._spec_x0 = (w, x0)
@@ -1196,12 +1231,17 @@ class App:
         ui_common.draw_track(c, y, x1, s["track"], s.get("show"), active, self.tick // 2)
 
     def _draw_lcd(self):
+        self._paint_lcd()
+        ui_common.lcd_scale(self.lcd)
+
+    def _paint_lcd(self):
+        """The display at 100%: _draw_lcd grows it to the UI size."""
         c = self.lcd
         c.delete("all")
-        w = c.winfo_width() or 600
+        w, h = ui_common.lcd_size(c, self._lcd_h())
         s = self.snap
         state = s["player"] if s["state"] == "playing" else s["state"]
-        ui_common.draw_theme_fx(c, w, c.winfo_height() or ui_common.LCD_H, state == "playing")
+        ui_common.draw_theme_fx(c, w, h, state == "playing")
         active = state not in ("idle",)
         col = LCD if active else LCD_DIM
 
@@ -1242,7 +1282,7 @@ class App:
         pl = self.client.player
         playing = state == "playing" and max(pl.levels) > 0
         spec = self._draw_spectrum(c, w, lines, pl.spec_frame if playing else None, playing)
-        ui_common.draw_separators(c, w, c.winfo_height() or ui_common.LCD_H, spec)
+        ui_common.draw_separators(c, w, h, spec)
         # bottom band, full width: track row (STAMP at its end while stamping), progress bar
         ty, tx1 = ui_common.BAND_TEXT_Y, w - (92 if self.stamping else 12)
         self._draw_track(c, ty, tx1, s, active)
@@ -1257,6 +1297,8 @@ class App:
             self.wave.draw(c, x0, x1, ui_common.BAND_SEP_Y + ui_common.PWAVE_EXTRA // 2, 16,
                            (s["track"], dur) if s["progress"] else None, pos / dur if dur else 0,
                            state == "playing")
+        if self.lyr.band_h():
+            self.lyr.draw_band(c, w, ui_common.LCD_H + (ui_common.PWAVE_EXTRA if wave else 0), s, self.tick)
         draw_vu(c, w, self.vu, active)
         if self.stamping:
             on = (self.tick // 5) % 2 == 0

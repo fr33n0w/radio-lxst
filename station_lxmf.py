@@ -68,8 +68,8 @@ DEFAULT_REPLIES = {
              "Dial it in Sideband or rnphone (Voice, profile SHQ), or in the radio-lxst player.\n"
              "LXST destination: {lxst}\n"
              "LXMF address (messages): {lxmf}\n"
-             "Station announce: {station}\n"
-             "Get the radio-lxst station and player: {repo}{page}"),
+             "Station announce: {station}{chat}{page}\n"
+             "Get the radio-lxst station and player: {repo}"),
     "subscribed": "Subscribed: you will get a message when {name} goes on or off air. Send unsubscribe to stop.",
     "already_subscribed": "You are already subscribed.",
     "unsubscribed": "Unsubscribed, no more messages.",

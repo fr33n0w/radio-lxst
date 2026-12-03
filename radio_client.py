@@ -23,13 +23,15 @@ except Exception:
 
 from LXST.Codecs import Opus
 
-__version__ = "0.8"
+__version__ = "0.9"
 
 STATION_ASPECT = "radiolxst.station"
 FIELD_SIGNALLING = 0x00
 FIELD_FRAMES = 0x01
 FIELD_META = "radiolxst"  # station info inside the call, ignored by plain LXST phones
 FIELD_LISTENER = "radiolxst_listener"  # our name, sent to the station inside the call
+FIELD_SEQ = "q"  # packet counter 0-255 (stations 0.9+): a gap = lost packets
+CONCEAL_MAX_MS = 2000  # longer gaps are not filled: the buffer covers them, or it is an outage
 STATUS_BUSY, STATUS_REJECTED, STATUS_AVAILABLE, STATUS_RINGING = 0x00, 0x01, 0x03, 0x04
 STATUS_CONNECTING, STATUS_ESTABLISHED = 0x05, 0x06
 PREFERRED_MODE, PREFERRED_PROFILE = 0xF0, 0xFF
@@ -71,8 +73,10 @@ def drop_path(dh):
     except Exception:
         pass
     try:
-        with RNS.Transport.path_table_lock:
-            RNS.Transport.path_table.pop(dh, None)
+        if RNS.Transport.expire_path(dh):
+            t = time.time()
+            while RNS.Transport.has_path(dh) and time.time() - t < 2:
+                time.sleep(0.1)  # gone at the next table clean-up (250 ms)
     except Exception:
         pass
 
@@ -87,9 +91,34 @@ def station_room(meta):
     return None
 
 
+def fix_text(s):
+    """Titles that older stations read with the wrong charset: UTF-8 seen as Latin-1 ("CafÃ©") or Russian
+    Windows-1251 seen as Latin-1 ("Ïîëåò"). Anything else comes back as it is."""
+    if not isinstance(s, str) or not any("À" <= ch <= "ÿ" for ch in s):
+        return s
+    try:
+        b = s.encode("cp1252")
+    except UnicodeEncodeError:
+        try:
+            b = s.encode("latin-1")
+        except UnicodeEncodeError:
+            return s
+    try:
+        u = b.decode("utf-8")
+        if u != s:
+            return u
+    except UnicodeDecodeError:
+        pass
+    letters = [ch for ch in s if ch.isalpha()]
+    high = sum(1 for ch in letters if "À" <= ch <= "ÿ")
+    if high >= 3 and high > len(letters) * 0.5:
+        return b.decode("cp1251", "replace")
+    return s
+
+
 def no_onair(np_):
-    """Track text without the "ON AIR: " of stations before 0.8."""
-    return np_[8:] if np_.startswith("ON AIR: ") else np_
+    """Track text without the "ON AIR: " of stations before 0.8 (and the charset fixed)."""
+    return fix_text(np_[8:] if np_.startswith("ON AIR: ") else np_)
 
 class _Sink:
     channels = CHANNELS
@@ -328,6 +357,57 @@ class _Resampler:
         return out
 
 
+LEVEL_TARGET = -16.0   # LUFS every station is brought to by the leveler
+LEVEL_MAX_DB = 12.0    # most the leveler adds or takes away
+LEVEL_GATE = -45.0     # quieter frames (pauses, fades) do not move it
+LEVEL_WINDOW_S = 6.0   # loudness averaged over about this long
+LEVEL_RATE_DB = 1.5    # dB/s the gain moves at most (6x in the first seconds of a station)
+LEVEL_CEIL = 0.97      # peaks held under this after the gain
+LEVEL_RELEASE_DB = 6.0  # dB/s the peak guard lets go
+LEVEL_PEAK_FALL_DB = 0.5  # dB/s the remembered peak falls: the gain never boosts into peaks of the last seconds
+
+
+class Leveler:
+    """Same loudness for every station: slow gain from the K-weighted loudness of the last seconds,
+    plus a peak guard so a boost never clips. Gains ramp inside each frame: no steps heard."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.power = None
+        self.gain_db = 0.0
+        self.guard_db = 0.0
+        self.heard_s = 0.0
+        self.peak_hold = 0.0
+
+    def process(self, f, kp):
+        dur = len(f) / SAMPLE_RATE
+        lu = bpmdet.lufs_of(kp)
+        if lu is not None and lu > LEVEL_GATE:
+            self.heard_s += dur
+            a = min(1.0, dur / LEVEL_WINDOW_S)
+            self.power = kp if self.power is None else self.power + (kp - self.power) * a
+        peak = float(np.abs(f).max())
+        self.peak_hold = max(peak, self.peak_hold * 10 ** (-LEVEL_PEAK_FALL_DB * dur / 20))
+        gain = self.gain_db
+        if self.power is not None:
+            want = max(-LEVEL_MAX_DB, min(LEVEL_MAX_DB, LEVEL_TARGET - bpmdet.lufs_of(self.power)))
+            if self.peak_hold > 1e-6:
+                want = min(want, 20 * math.log10(LEVEL_CEIL / self.peak_hold))  # no boost into the recent peaks
+            step = LEVEL_RATE_DB * dur * (6 if self.heard_s < 3 else 1)
+            gain += max(-step, min(step, want - gain))
+        guard = min(0.0, self.guard_db + LEVEL_RELEASE_DB * dur)
+        if peak > 1e-6:
+            guard = min(guard, 20 * math.log10(LEVEL_CEIL / peak) - gain)
+        g0, g1 = 10 ** ((self.gain_db + self.guard_db) / 20), 10 ** ((gain + guard) / 20)
+        if peak * g0 > LEVEL_CEIL:
+            g0 = g1  # a peak in this frame: no ramp down from a gain that would clip it
+        self.gain_db, self.guard_db = gain, guard
+        ramp = np.linspace(g0, g1, len(f), dtype=np.float32)[:, None]
+        return f * ramp, g1
+
+
 class Player:
     """Jitter buffer + sound card output. Starts after `prefill` seconds of audio, rebuffers on underrun."""
 
@@ -337,6 +417,8 @@ class Player:
         self.device = device
         self.volume_db = 0.0
         self.muted = False
+        self.leveler = Leveler()
+        self.level_on = False
         self.frames = deque()
         self.buffered = 0
         self.lock = threading.Lock()
@@ -417,6 +499,7 @@ class Player:
             return
         self.state = "buffering"
         self._step, self._rs = 1.0, None
+        self.leveler.reset()  # a new station: its own loudness
         self._run_id += 1
         self.running = True
         if self._thread is None:
@@ -500,14 +583,20 @@ class Player:
                 target = max(0.5, self.prefill / 2)  # refill faster after a dropout
                 fed = False  # the card empties while we refill: not a card gap
                 continue
+            kp = bpmdet.k_power(f)  # one analysis for the leveler and the meter
+            if self.level_on:
+                f, g = self.leveler.process(f, kp)
+                kp *= g * g
             if self.muted:
                 f = np.zeros_like(f)  # still paced and consumed: unmute is live, no delay
+                kp = 0.0
             elif self.volume_db:
                 f = np.clip(f * 10 ** (self.volume_db / 20), -1.0, 1.0)
+                kp *= 10 ** (self.volume_db / 10)
             peak = np.abs(f).max(axis=0)
             self.levels = (float(peak[0]), float(peak[-1]))
             self.spec_frame = f  # the display's analyser takes it from here
-            self.meter.append((time.monotonic(), self.levels[0], self.levels[1], len(f), bpmdet.k_power(f) * len(f)))
+            self.meter.append((time.monotonic(), self.levels[0], self.levels[1], len(f), kp * len(f)))
             if fed and self._card_empty(player):
                 self.card_gaps += 1
             player.play(fit_channels(f, getattr(player, "channels", CHANNELS)).astype(np.float32))
@@ -818,6 +907,10 @@ class Client:
         self.started = None
         self.bytes = 0
         self.frames = 0
+        self.concealed = 0  # lost packets filled by the Opus decoder (stations 0.9+)
+        self._seq = None
+        self._seq_t = 0.0
+        self._pkt_ms = 60
         self.decoder = None
         self._gen = 0
         self.meta = {}
@@ -914,7 +1007,8 @@ class Client:
         dest = RNS.Destination(remote, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxst", "telephony")
         self.decoder = Opus()
         self.decoder.sink = _Sink()
-        self.bytes = self.frames = 0
+        self.bytes = self.frames = self.concealed = 0
+        self._seq = None
         link = RNS.Link(dest, closed_callback=lambda l: self._closed(l, gen))
         link.set_packet_callback(lambda data, packet: self._packet(link, data, gen))
         self.link = link
@@ -995,6 +1089,7 @@ class Client:
                 RNS.log(f"Tuned in to {self.station_name or self.call_id}", RNS.LOG_NOTICE)
         meta = msg.get(FIELD_META)
         if isinstance(meta, dict):
+            meta = {k: fix_text(v) if k in ("np", "t", "n", "sn") else v for k, v in meta.items()}
             if meta.get("np") != self.meta.get("np"):
                 self.prev_meta = (self.meta, getattr(self, "meta_t", 0))  # still heard until the buffer plays out
                 try:
@@ -1020,17 +1115,47 @@ class Client:
                     self._fail("station off air")
         frames = msg.get(FIELD_FRAMES)
         if frames is not None:
+            if not self._check_seq(msg.get(FIELD_SEQ)):
+                return
             for f in frames if isinstance(frames, list) else [frames]:
                 if not f or f[0] != 0x01:
                     continue  # only Opus
                 try:
                     pcm = self.decoder.decode(f[1:])
                     self.player.push(pcm)
+                    self._pkt_ms = round(len(pcm) * 1000 / SAMPLE_RATE)
                     self.last_audio = time.time()
                     self.frames += 1
                     self.bytes += size
                 except Exception as e:
                     RNS.log(f"Decode error: {e}", RNS.LOG_DEBUG)
+
+    def _check_seq(self, seq):
+        """False for a packet already played. Lost packets before this one become Opus concealment:
+        the buffer keeps its size instead of losing their length for good."""
+        if not isinstance(seq, int):
+            return True  # station before 0.9
+        now, last, last_t = time.monotonic(), self._seq, self._seq_t
+        d = (seq - last) & 0xFF if last is not None else 1
+        if d == 0 or (d > 128 and now - last_t < 2):
+            return False  # duplicate or late: its place was already played (a long silence restarts the count)
+        self._seq, self._seq_t = seq, now
+        missing = d - 1
+        if 0 < missing <= 128 and missing * self._pkt_ms <= CONCEAL_MAX_MS and now - last_t < CONCEAL_MAX_MS / 1000 + 1 \
+                and self.decoder.decoder_configured:
+            self._conceal(missing)
+        return True
+
+    def _conceal(self, packets):
+        try:
+            dec = self.decoder
+            for _ in range(packets * self._pkt_ms // 60):
+                raw = dec.opus_decoder.decode_missing_packet(60)
+                pcm = np.frombuffer(raw, dtype="int16") / dec.TYPE_MAP_FACTOR
+                self.player.push(pcm.reshape(len(pcm) // dec.channels, dec.channels))
+            self.concealed += packets
+        except Exception as e:
+            RNS.log(f"Concealment error: {e}", RNS.LOG_DEBUG)
 
     def _closed(self, link, gen):
         if gen != self._gen or link is not self.link:
@@ -1176,7 +1301,7 @@ class Client:
             "live": self.live_text(shown), "v": str(meta.get("v") or "")[:16],
             "q": str(meta.get("q") or "")[:24], "ms": meta.get("ms"), "kb": meta.get("kb"),  # what this client gets (0.7 stations)
             "time": el, "kbps": self.bytes * 8 / el / 1000 if el > 1 else 0,
-            "buffer_s": p.buffer_s, "player": p.state, "underruns": p.underruns, "card_gaps": p.card_gaps, "overflows": p.overflows, "levels": p.levels,
+            "buffer_s": p.buffer_s, "player": p.state, "underruns": p.underruns, "concealed": self.concealed, "card_gaps": p.card_gaps, "overflows": p.overflows, "levels": p.levels,
             "hops": (RNS.Transport.hops_to(self.link.destination.hash)
                      if self.link and RNS.Transport.has_path(self.link.destination.hash) else None),
         }
@@ -1220,6 +1345,7 @@ def main():
     ap.add_argument("--quality", choices=list(PROFILES), default="SHQ")
     ap.add_argument("--buffer", type=float, default=3.0, help="seconds of audio buffered before playing")
     ap.add_argument("--volume", type=float, default=0.0, help="dB")
+    ap.add_argument("--leveler", action="store_true", help=f"bring every station to {LEVEL_TARGET:g} LUFS")
     ap.add_argument("--device", default=None, help="output device (part of its name)")
     ap.add_argument("--identity", default=os.path.join(here, "storage", "client_identity"))
     ap.add_argument("--reconnect", action="store_true",
@@ -1284,6 +1410,7 @@ def main():
 
     cl = Client(load_identity(a.identity), prefill=a.buffer, device=a.device, nick=a.nick)
     cl.player.volume_db = a.volume
+    cl.player.level_on = a.leveler
     cl.reconnect = a.reconnect
     directory.on_heard = cl.station_back
     cl.steady = a.quality == "STEADY"
@@ -1297,6 +1424,7 @@ def main():
                   (f" pk {pk:5.1f} dBFS" if pk is not None else " pk    -- dBFS")
             msg = f" {s['message'][:20]}" if s["message"] else ""
             line = (f"{s['state']}{msg}  buf {s['buffer_s']:.1f}s  {s['kbps']:.1f} kbit/s  {out}  drops {s['underruns']}"
+                    + (f" lost {s['concealed']}" if s["concealed"] else "")
                     + (f" card {s['card_gaps']}" if s["card_gaps"] else ""))
             print(f"\r{line:<{max(len(line), getattr(main, '_w', 0))}}", end="", flush=True)  # blanks clear a longer old line
             main._w = len(line)

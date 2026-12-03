@@ -301,12 +301,13 @@ def values(radio, settings):
     big = banner(name, pal) or f"`F{accent(pal)}`!{esc(name)}`!`f"
     on = snap["on_air"]
     badge = (f"`B1a4`Fefe`!   ● ON AIR   `!`f`b" if on else f"`B522`Fdbb   ○ OFF AIR   `f`b")
+    hide = getattr(radio, "hide_titles", False)
     np_ = radio.track_text() if on and radio.shown_source is not None else ""
     if on:
         slots = f" / {radio.slots}" if radio.slots else ""
         show = getattr(radio, "show_name", "")
         now = ((f"`F{GREY}Show`f `F{accent(pal)}`!{esc(show)}`!`f\n" if show else "") +
-               f"`F{GREY}Now playing`f\n`F{WHITE}`!{esc(np_ or 'live')}`!`f\n"
+               ("" if hide else f"`F{GREY}Now playing`f\n`F{WHITE}`!{esc(np_ or 'live')}`!`f\n") +
                f"`F{GREY}Listeners`f {snap['listeners']}{slots}   `F{GREY}On air for`f {_dur(snap['uptime'])}")
     else:
         now = f"`F{GREY}The station is resting: send \"subscribe\" by LXMF to know when it is back`f"
@@ -339,7 +340,7 @@ def values(radio, settings):
              f"`F{GREY}Listeners`f {a['unique']}\n"
              f"`F{GREY}On air`f {_dur(a['air_s'])}   `F{GREY}Tracks played`f {a['tracks']}   `F{GREY}Peak`f {a['peak']}")
     from station_stats import top_tracks
-    top_rows = top_tracks(radio.storage, 5) if settings.get("page_top") else []
+    top_rows = top_tracks(radio.storage, 5) if settings.get("page_top") and not radio.hide_titles else []
     top = ""
     if top_rows:
         top = f"`F{GREY}Most played`f\n" + "\n".join(f"`F{accent(pal)}{n}x`f  {esc(t)}" for n, _, t in top_rows)

@@ -33,7 +33,7 @@ ADMIN_PRESETS = (
     "beatmix on", "beatmix off", "beatmix BEATS", "loop out on", "loop out off", "loop in on", "loop in off",
     "loop beats N", "loop times N",
     "jingles", "jingles on", "jingles off", "jingles every N", "jingles order name", "jingles order random",
-    "jingles folder PATH", "jingles show on", "jingles show off",
+    "jingles folder PATH", "jingles show on", "jingles show off", "jingles add N", "jingles minutes N",
     # playlist
     "list", "list FROM COUNT", "find TEXT", "play TRACK", "queue TRACKS", "remove TRACKS", "clear yes",
     "move TRACKS up", "move TRACKS down", "move TRACK to POS", "added", "unplayed TRACKS", "reshuffle",
@@ -121,21 +121,26 @@ def load_ready(identity):
 
 
 def ensure_stamp(identity):
-    """Announce stamp of our LXMF address (RNS 1.6.1+), made in a child process the first time.
-    RNS would make it inside this process on the first path request for us: one core busy holding
-    the GIL (the window freezes) and the call's path requests queued behind it for minutes."""
+    """Announce stamp of our LXMF address (RNS 1.6.1+), made the first time.
+    On Windows and macOS RNS uses one core holding the GIL (the window freezes): there a child process
+    makes it. Elsewhere RNS hashes in worker processes and this one stays free."""
     if load_ready(identity):
         return True
-    from RNS.Stamps import store_destination_stamp
+    from RNS.Stamps import store_destination_stamp, generate_stamp
     dh, material, value = _stamp_job(identity)
     RNS.log("Making the announce stamp of the client LXMF address (first start only, a few minutes)",
             RNS.LOG_NOTICE)
     t = time.time()
-    flags = 0x00004000 | 0x08000000 if sys.platform == "win32" else 0  # below normal priority, no console
     try:
-        out = subprocess.run([sys.executable, os.path.abspath(__file__), "--stamp", material.hex(), str(value)],
-                             capture_output=True, text=True, creationflags=flags, timeout=3600).stdout.split()
-        stamp, got = bytes.fromhex(out[-2]), float(out[-1])
+        if sys.platform in ("win32", "darwin"):
+            flags = 0x00004000 | 0x08000000 if sys.platform == "win32" else 0  # below normal priority, no console
+            out = subprocess.run([sys.executable, os.path.abspath(__file__), "--stamp", material.hex(), str(value)],
+                                 capture_output=True, text=True, creationflags=flags, timeout=3600).stdout.split()
+            stamp, got = bytes.fromhex(out[-2]), float(out[-1])
+        else:
+            stamp, got = generate_stamp(material, stamp_cost=value, expand_rounds=0, size=RNS.Identity.STAMPLENGTH)
+            if stamp is None:
+                raise RuntimeError("stamp generation aborted")
     except Exception as e:
         RNS.log(f"Announce stamp not made: {e}", RNS.LOG_ERROR)
         return False

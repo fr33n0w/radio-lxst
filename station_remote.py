@@ -14,6 +14,9 @@ SPEC_BANDS = 32       # analyser bands sent, the window regroups them to its wid
 SPEC_LO, SPEC_HI = 30.0, 22000.0
 SPEC_FLOOR, SPEC_TOP = -66.0, 6.0
 WAVE_BUCKETS = 1000   # waveform values per track sent to the remote
+WAVE_DIR = None       # <storage>/waveforms, set by the station: envelopes kept on disk
+WAVE_KEEP = 4000      # values per file on disk (the display draws at most about 1500 columns)
+WAVE_FILES_MAX = 3000  # files kept, the least used go first
 LOG_FIRST = 300       # log lines a new remote gets
 RESULTS_KEEP = 60     # s a command result waits to be fetched
 STATE_KEYS = ("on_air", "uptime", "listeners", "rows", "peak", "calls", "bytes", "buffer_ms", "source_state",
@@ -32,7 +35,7 @@ PL_PATCH_MAX = 200    # analysis results sent as changed rows, more = the whole 
 CHAT_FIRST = 150      # chat lines a remote gets when it opens the tab
 INPUT_KEYS = ("mode", "url", "folder", "input_device", "shuffle", "fade_on", "fade_s", "mix_on", "mix_s",
               "trim_silence", "beat_on", "beat_n", "loop_out", "loop_in", "loop_n", "loop_times",
-              "jingle_on", "jingle_folder", "jingle_every", "jingle_order", "jingle_show")
+              "jingle_on", "jingle_folder", "jingle_every", "jingle_order", "jingle_show", "jingle_min")
 
 def order_key(items):
     """Fingerprint of the track order: a remote's track numbers are valid only for the order it saw."""
@@ -98,6 +101,82 @@ def envelope(path, rate=16000, block=800):
     return None
 
 
+_wave_lock = threading.Lock()
+_wave_busy = {}  # path -> (Event, [result]): one ffmpeg per file for the display and the remote
+_wave_saved = 0
+
+
+def _wave_file(path):
+    import hashlib
+    st = os.stat(path)
+    key = f"{os.path.normcase(os.path.abspath(path))}|{st.st_size}|{int(st.st_mtime)}"
+    return os.path.join(WAVE_DIR, hashlib.sha1(key.encode("utf-8")).hexdigest() + ".npy")
+
+
+def shrink(data, n=WAVE_KEEP):
+    """(peaks, means) down to n values each, the max of each stretch."""
+    if len(data[0]) <= n:
+        return data
+    idx = (np.arange(n) * len(data[0])) // n
+    return tuple(np.maximum.reduceat(a, idx) for a in data)
+
+
+def _wave_prune():
+    try:
+        fs = [os.path.join(WAVE_DIR, f) for f in os.listdir(WAVE_DIR) if f.endswith(".npy")]
+        if len(fs) > WAVE_FILES_MAX:
+            fs.sort(key=os.path.getmtime)
+            for f in fs[:len(fs) - WAVE_FILES_MAX * 9 // 10]:
+                os.remove(f)
+    except OSError:
+        pass
+
+
+def cached_envelope(path):
+    """envelope() of a file, from WAVE_DIR when worked out before (at most WAVE_KEEP values): no ffmpeg
+    at a restart. None if ffmpeg fails."""
+    global _wave_saved
+    f = None
+    if WAVE_DIR:
+        try:
+            f = _wave_file(path)
+            a = np.load(f)
+            os.utime(f)  # used: kept longer
+            return a[0].astype(np.float32) / 65535, a[1].astype(np.float32) / 65535
+        except (OSError, ValueError, IndexError):
+            pass
+    with _wave_lock:
+        job = _wave_busy.get(path)
+        mine = job is None
+        if mine:
+            job = _wave_busy[path] = (threading.Event(), [None])
+    if not mine:
+        job[0].wait(600)
+        return job[1][0]
+    try:
+        data = envelope(path)
+        if data is not None:
+            data = shrink(data)
+            if f:
+                try:
+                    os.makedirs(WAVE_DIR, exist_ok=True)
+                    tmp = f + ".tmp"
+                    with open(tmp, "wb") as fh:
+                        np.save(fh, np.round(np.clip(np.stack(data), 0, 1) * 65535).astype(np.uint16))
+                    os.replace(tmp, f)
+                    _wave_saved += 1
+                    if _wave_saved % 50 == 1:
+                        _wave_prune()
+                except OSError:
+                    pass
+        job[1][0] = data
+        return data
+    finally:
+        job[0].set()
+        with _wave_lock:
+            _wave_busy.pop(path, None)
+
+
 def buckets(data, n=WAVE_BUCKETS):
     """(peaks, means) squeezed to n values each, as bytes 0..255."""
     out = []
@@ -119,6 +198,8 @@ class Remote:
         global sl, STREAMS
         import station_lxmf as sl  # here: the display code imports band_levels / envelope without them
         from station_ctl import STREAMS
+        global WAVE_DIR
+        WAVE_DIR = os.path.join(radio.storage, "waveforms")
         self.radio = radio
         self.st = st          # station_ctl.Station: settings and log
         self.run = run        # (line, who) -> reply lines, in the right thread
@@ -232,7 +313,7 @@ class Remote:
         ch = r.chat
         out["info"] = {"name": r.name, "show": r.show_name, "cid": r.identity_hash, "slots": r.slots,
                        "lxmf": bool(r.lxmf_on), "rrc": "on" if ch and ch.joined else "wait" if ch and ch.want else "off",
-                       "np": r.now_playing_text() if snap["on_air"] else snap["now_playing"],
+                       "np": r.now_playing_text(public=False) if snap["on_air"] else snap["now_playing"],
                        "folder": bool(src is not None and getattr(src, "folder", None)),
                        "norm_gain": _num(nm.get("gain_db", 0.0)), "track": os.path.basename(wpath) if wpath else None,
                        "late": r.underruns}
@@ -405,7 +486,8 @@ class Remote:
             gain = "..." if waiting else "?"
         else:
             gain = f"{sys.modules[type(pl).__module__].norm_gain_db(target, b['lufs']):+.1f}"
-        return [pl.rel(p), round((b or {}).get("dur") or 0), btxt, gain, 1 if now else 0, pl.plays.get(p) or 0,
+        name = ("♪ " if self.st.jingles.is_jingle(p) else "") + pl.rel(p)
+        return [name, round((b or {}).get("dur") or 0), btxt, gain, 1 if now else 0, pl.plays.get(p) or 0,
                 int(last or 0)]
 
     def _chat(self, data):
@@ -437,7 +519,7 @@ class Remote:
                 self.waves.pop(k, None)
 
         def work():
-            data = envelope(path)
+            data = cached_envelope(path)
             with self.lock:
                 self.waves[path] = buckets(data) if data else None
         threading.Thread(target=work, daemon=True).start()

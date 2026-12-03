@@ -58,13 +58,14 @@ def keep_path():
 
 keep_path()
 
-__version__ = "0.8"
+__version__ = "0.9"
 
 APP_NAME = "lxst"
 ASPECT = "telephony"
 STATION_ASPECT = ("radiolxst", "station")
 FIELD_META = "radiolxst"
 FIELD_LISTENER = "radiolxst_listener"  # the name a client sends us inside the call
+FIELD_SEQ = "q"  # packet counter 0-255 for our clients: they conceal lost packets instead of draining the buffer
 META_REFRESH = 30
 ANNOUNCE_MIN_EVERY = 20  # minutes, periodic announces never more often
 ANNOUNCE_MIN_GAP = 600   # seconds between any two announces (manual, on air, stop)
@@ -311,6 +312,10 @@ class Playlist:
         self.current = None  # last track picked by next()
         self._idx = 0        # its index, used if it leaves the list
         self._forced = None  # play_now() target
+        self.auto_jingles = set()  # jingles the station put in the list (taken out again when jingles go off)
+        self.jingle_plan = {}  # jingle ahead -> track it follows, at the last plan
+        self.jingle_skip = set()  # tracks after which the user took the jingle out: no new one there
+        self.jingle_sig = None  # (every, order, folder) of the last plan
         self.version = 0     # bumped at every change: the GUI redraws on it
         self.scanned = False
         if scan:
@@ -356,6 +361,7 @@ class Playlist:
             saved = self._load().get(self.folder, {}) if saved is None else saved
             self.extra = list(saved.get("extra", []))
             self.removed = {os.path.join(self.folder, r) for r in saved.get("removed", [])}
+            self.auto_jingles = {os.path.join(self.folder, r) for r in saved.get("auto_jingles", [])}
 
     def add(self, paths):
         """Add files or folders from anywhere: they stay where they are, only the list keeps them.
@@ -381,6 +387,17 @@ class Playlist:
                     self.extra.remove(p)  # an added file: just forget it
                 else:
                     self.removed.add(p)
+            self.auto_jingles -= gone
+            self.order = [p for p in self.order if p not in gone]
+            self._changed()
+
+    def drop(self, paths):
+        """Take jingles the station put in the list out again, without marking them removed."""
+        with self.lock:
+            self._load_lists()
+            gone = set(paths)
+            self.extra = [e for e in self.extra if e not in gone]
+            self.auto_jingles -= gone
             self.order = [p for p in self.order if p not in gone]
             self._changed()
 
@@ -392,6 +409,7 @@ class Playlist:
             self.removed |= {p for p in self.order if self._under(p, self.folder)}
             self.extra = []
             self.order = []
+            self.auto_jingles, self.jingle_plan, self.jingle_skip = set(), {}, set()
             self._idx, self._forced = 0, None
             self._changed()
 
@@ -423,6 +441,8 @@ class Playlist:
                 entry["extra"] = list(self.extra)
             if self.removed:
                 entry["removed"] = sorted(self._key(p) for p in self.removed)
+            if self.auto_jingles:
+                entry["auto_jingles"] = sorted(self._key(p) for p in self.auto_jingles)
         folders = self._load()
         folders[self.folder] = entry
         keep = sorted(folders, key=lambda k: folders[k].get("t", 0), reverse=True)[:self.MAX_FOLDERS]
@@ -571,6 +591,22 @@ class Playlist:
                 self.order = order
                 self._changed()
 
+    def insert_after(self, path, after):
+        """Put path in the list right after track after (a jingle by hand: kept in the list like a track)."""
+        with self.lock:
+            self._load_lists()
+            p = os.path.abspath(path)
+            self.removed.discard(p)
+            if not self._under(p, self.folder) and p not in self.extra:
+                self.extra.append(p)
+            self.auto_jingles.discard(p)  # by hand: stays when jingles go off
+            if p in self.order:
+                self.order.remove(p)
+            at = self.order.index(after) + 1 if after in self.order else len(self.order)
+            self.order.insert(at, p)
+            self._changed()
+        return at + 1
+
     def play_next(self, paths):
         """Put the tracks right after the one on air, in the given order."""
         with self.lock:
@@ -603,7 +639,8 @@ class Playlist:
 
 
 JINGLE_ORDERS = ("name", "random")
-JINGLE_SHOWN_MAX = 300  # jingle rows the playlist view shows ahead
+JINGLE_DUCK_S = 0.6     # stream: s the stream takes to go down before a jingle and back up after it
+JINGLE_LEAD_MAX_S = 10  # stream: silence skipped at the start of a jingle, at most
 
 
 class Jingles:
@@ -631,6 +668,13 @@ class Jingles:
         except (TypeError, ValueError):
             return 4
 
+    def minutes(self):
+        """Stream URL: a jingle every this many minutes."""
+        try:
+            return max(1, min(240, int(self.s.get("jingle_min") or 30)))
+        except (TypeError, ValueError):
+            return 30
+
     def order(self):
         return self.s.get("jingle_order") if self.s.get("jingle_order") in JINGLE_ORDERS else "name"
 
@@ -653,6 +697,19 @@ class Jingles:
 
     def name(self, path):
         return os.path.splitext(os.path.basename(path))[0] if path else ""
+
+    def is_jingle(self, path):
+        """The file is in the jingle folder (put in the list by hand: played as a jingle)."""
+        d = self.folder()
+        if not d or not path:
+            return False
+        return Playlist._under(os.path.abspath(path), os.path.abspath(d))
+
+    def random_new(self, have):
+        """A jingle of the folder at random, one not in have if there is one; None when the folder is empty."""
+        fs = self.files()
+        new = [p for p in fs if p not in set(have)]
+        return random.choice(new or fs) if fs else None
 
     def track(self, pl=None, old=None, new=None):
         """A playlist track starts; with a jump (Play now) from old to new the jingle rows stay where they were."""
@@ -677,11 +734,132 @@ class Jingles:
                 return None
             return self.take(after)
 
+    def listed(self):
+        """Jingles every N tracks go in the list as tracks: numbered, moved and removed like them."""
+        return bool(self.s.get("jingle_show", True)) and self.on()
+
+    def heard(self, path):
+        """A jingle of the list goes on air: counting starts again."""
+        with self.lock:
+            self.last, self.count = path, 0
+            self.version += 1
+
+    def _choose(self, busy, after):
+        """Next jingle for a new place in the list, one not in busy; None when all are."""
+        fs = self.files()
+        if self.order() == "name":
+            a = after.lower() if after else None
+            i = next((k for k, p in enumerate(fs) if a is not None and p.lower() > a), 0)
+            return next((fs[(i + k) % len(fs)] for k in range(len(fs)) if fs[(i + k) % len(fs)] not in busy), None)
+        self.upcoming(len(fs) + 1)
+        for k, p in enumerate(self._queue):
+            if p not in busy:
+                del self._queue[k]
+                return p
+        return None
+
+    def plan(self, pl, live=False):
+        """List mode: jingles in the list every N tracks after the last one ahead of the track on air, while
+        the folder has jingles not already ahead (one played before is moved forward). Off or hidden: the
+        ones the station put there are taken out. One the user takes out leaves its place empty."""
+        on = self.listed()
+        with self.lock, pl.lock:
+            pl._load_lists()
+            o = pl.order
+            stray = {p for p in pl.auto_jingles if p != pl.current and (not on or not self.is_jingle(p))}
+            if stray:
+                pl.drop(stray)
+            if not on:
+                pl.jingle_plan, pl.jingle_skip, pl.jingle_sig = {}, set(), None
+                return
+            sig = (self.every(), self.order(), self.folder())
+            if pl.jingle_sig not in (None, sig):  # every N, order or folder changed: planned again
+                cur = pl.order.index(pl.current) if pl.current in pl.order else -1
+                again = set(pl.order[cur + 1:]) & pl.auto_jingles
+                if again:
+                    pl.drop(again)
+                pl.jingle_plan, pl.jingle_skip = {}, set()
+            pl.jingle_sig = sig
+            o = pl.order
+            cur = o.index(pl.current) if pl.current in o else -1
+            ahead = o[cur + 1:]
+            for p, a in pl.jingle_plan.items():
+                if p not in ahead and p != pl.current:
+                    pl.jingle_skip.add(a)
+            pos = {p: i for i, p in enumerate(o)}
+            pl.jingle_skip = {a for a in pl.jingle_skip if (pos.get(a, -2) >= cur if a is not None else cur < 0)}
+            back = 0
+            for p in reversed(o[:cur + 1]):
+                if self.is_jingle(p):
+                    break
+                back += 1
+            c = min(back, self.count) if live else back
+            if pl.current in pl.jingle_skip:
+                c = 0
+            every = self.every()
+            busy = {p for p in ahead if self.is_jingle(p)} | ({pl.current} if pl.current else set())
+            last = pl.current if pl.current and self.is_jingle(pl.current) else self.last
+            prev = pl.current if cur >= 0 else None
+            # new ones only after the last jingle ahead (or place of one taken out): what the user placed stays
+            fill_from = max((i for i, p in enumerate(ahead) if self.is_jingle(p) or p in pl.jingle_skip), default=-1)
+            new, plan, moved, full = [], {}, set(), False
+            for i, p in enumerate(ahead + [None]):  # None: the place after the last track
+                isj = p is not None and self.is_jingle(p)
+                if not isj and c >= every and not full and i > fill_from:
+                    f = self._choose(busy, last)
+                    if f is None:
+                        full = True
+                    else:
+                        new.append(f)
+                        busy.add(f)
+                        moved.add(f)
+                        plan[f], last, prev, c = prev, f, f, 0
+                        pl.auto_jingles.add(f)
+                if p is None:
+                    break
+                new.append(p)
+                if isj:
+                    plan[p], last, c = prev, p, 0
+                else:
+                    c = 0 if p in pl.jingle_skip else c + 1  # a jingle taken out: counted as if it played
+                prev = p
+            pl.jingle_plan = plan
+            if moved:
+                for f in moved:
+                    pl.removed.discard(f)
+                    if not pl._under(f, pl.folder) and f not in pl.extra:
+                        pl.extra.append(f)
+                pl.order = [p for p in o[:cur + 1] if p not in moved] + new
+                pl._changed()
+                self.version += 1
+
+    def next_listed(self, pl):
+        """List mode: (next jingle in the list, tracks before it) or None."""
+        items = pl.items()
+        cur = items.index(pl.current) if pl.current in items else -1
+        n = 0
+        for p in items[cur + 1:]:
+            if self.is_jingle(p):
+                return p, n
+            n += 1
+        return None
+
     def remove_at(self, pl, after, src=None):
         """Remove the jingle row after track index after (-1 = before the first). Error text or None."""
         items = pl.items()
         anchor = items[after] if 0 <= after < len(items) else None
         live = src is not None and getattr(src, "playlist", None) is pl
+        if self.listed():
+            nxt = items[after + 1] if after + 1 < len(items) else None
+            if nxt and self.is_jingle(nxt):
+                if live and nxt == pl.current:
+                    return "that jingle is already playing"
+                pl.remove([nxt])  # the next plan leaves its place empty
+            else:
+                with self.lock:
+                    pl.jingle_skip.add(anchor)
+                    self.version += 1
+            return None
         with self.lock:
             if live and getattr(src, "_is_jingle", False) and anchor == self.anchor:
                 return "that jingle is already playing"
@@ -732,30 +910,10 @@ class Jingles:
             self.version += 1
 
     def slots(self, pl, src=None):
-        """Jingle rows of a playlist view: [(after track index, name, on air)], -1 = before the first track.
-        [] when off or not shown."""
-        if not (self.s.get("jingle_show", True) and self.on()):
-            return []
-        items = pl.items()
-        live = src is not None and getattr(src, "playlist", None) is pl
-        cur = items.index(pl.current) if live and pl.current in items else -1
-        every, out = self.every(), []
-        with self.lock:
-            # on air, or taken and waiting for its track to end: right after the track it follows
-            anchor = items.index(self.anchor) if self.anchor in items else -1
-            if live and getattr(src, "jingle_on_air", False):
-                out.append((anchor, self.name(src.now_path), True))
-            elif live and getattr(src, "_is_jingle", False):
-                out.append((anchor, self.name(self.last), False))
-            at = cur + (max(0, every - self.count) if live else every)
-            slots = []
-            while at < len(items) and len(slots) < JINGLE_SHOWN_MAX:
-                if (items[at] if at >= 0 else None) not in self.removed:
-                    slots.append(at)
-                at += every
-            for at, p in zip(slots, self.upcoming(len(slots))):
-                out.append((at, self.name(p), False))
-        return out
+        """Jingle rows of a playlist view, between its tracks. Always [] now: shown, the jingles are tracks
+        of the list (planned here); hidden, they play without rows. Older remotes still read it."""
+        self.plan(pl, live=src is not None and getattr(src, "playlist", None) is pl)
+        return []
 
 
 def _ramp(n, up):
@@ -980,12 +1138,25 @@ def tag_title(tags, name):
     return f"{artist} - {t.get('title') or name}"
 
 
+def _cyrillic_bytes(b):
+    """Windows-1251 Russian text: whole words of bytes over 0xBF (Western text has a few accents in ASCII words)."""
+    letters = [c for c in b if c >= 0xC0 or 0x41 <= c <= 0x5A or 0x61 <= c <= 0x7A]
+    high = sum(1 for c in letters if c >= 0xC0)
+    return high >= 3 and high > len(letters) * 0.5
+
+
 def _tag_text(s):
     """A tag as sent: UTF-8, else Latin-1/cp1252 (many ICY servers and old tags)."""
     if not isinstance(s, str):
         return s
     b = s.encode("utf-8", "surrogateescape")
-    for enc in ("utf-8", "cp1252", "latin-1"):
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    if _cyrillic_bytes(b):
+        return b.decode("cp1251", "replace")
+    for enc in ("cp1252", "latin-1"):
         try:
             return b.decode(enc)
         except UnicodeDecodeError:
@@ -1025,9 +1196,13 @@ class Source:
                  beats=0, bpm_of=None, mix_log=None, norm=None, loop_out=False, loop_in=False, loop_n=8,
                  loop_times=4, resume=None, jingles=None):
         self.url, self.folder, self.shuffle = url, folder, shuffle
-        self.jingles = jingles  # folder: Jingles played between the tracks
+        self.jingles = jingles  # folder: Jingles played between the tracks; stream: one every jingle_min minutes
+        self._jg_last = time.monotonic()  # stream: when the last jingle ended (or the source started)
+        self._jg = None  # stream: the jingle on now {proc, phase down|play|up, pos, lead}
         self._is_jingle = False  # the file being read is a jingle
+        self._list_jingle = False  # ... one put in the list by hand (a list row, not a jingle row)
         self.jingle_on_air = False
+        self.list_jingle_on_air = False
         self.fade, self.mix, self.trim = fade, mix, trim
         self.beats, self.bpm_of = beats, bpm_of
         self.loop_out, self.loop_in, self.loop_n, self.loop_times = loop_out, loop_in, loop_n, loop_times
@@ -1096,13 +1271,18 @@ class Source:
         pos = self._track_lead + time.monotonic() - self._track_t0
         return (max(0.0, min(self.track_dur, pos)) if clamp else min(self.track_dur, pos)), self.track_dur
 
+    @property
+    def jingle_now(self):
+        """A jingle is heard now (between tracks or put in the list by hand)."""
+        return self.jingle_on_air or self.list_jingle_on_air
+
     def _track_started(self, name, lead, path=None):
         # the track sits after what is still queued: output buffer + frame queue
         wait = (self._cur - self._flushed) / SAMPLE_RATE + len(self.frames) * FRAME_MS / 1000
         self.now_playing, self.now_path, self.state = name, path, "playing"
         self.track_dur, self._track_t0, self._track_lead = self._next_dur, time.monotonic() + wait, lead
-        self.jingle_on_air = self._is_jingle
-        if self._is_jingle:  # not a track: no played mark, not in the stats
+        self.jingle_on_air, self.list_jingle_on_air = self._is_jingle, self._list_jingle
+        if self._is_jingle or self._list_jingle:  # not a track: no played mark, not in the stats
             return
         if path and self.playlist:
             self.playlist.mark_played(path)
@@ -1127,7 +1307,7 @@ class Source:
                     if len(chunk) < FRAME_BYTES:
                         break
                     self.state = "playing"
-                    self.frames.append(chunk)
+                    self.frames.append(self._stream_jingle(chunk) if self.jingles else chunk)
                 self.proc.kill()
             except FileNotFoundError:
                 self.state = "ffmpeg not found"
@@ -1139,6 +1319,76 @@ class Source:
                 self.state = "reconnecting"
                 RNS.log("Stream ended, reconnecting in 3 s", RNS.LOG_WARNING)
                 time.sleep(3)
+
+    def _stream_jingle(self, chunk):
+        """Stream: a jingle every jingle_min minutes, the stream faded out under it and back up after.
+        The stream is still read meanwhile (it stays live); the jingle is read from ffmpeg chunk by chunk."""
+        jg, st = self.jingles, self._jg
+        if st is None:
+            if not (jg.on() and time.monotonic() - self._jg_last >= jg.minutes() * 60):
+                return chunk
+            st = self._jg = self._jg_open(jg.take())
+        x = np.frombuffer(chunk, np.int16).reshape(-1, CHANNELS).astype(np.float32) / 32768
+        n, f, pos = len(x), int(JINGLE_DUCK_S * SAMPLE_RATE), st["pos"]
+        if st["phase"] == "down":
+            g = _ramp(f, False)[pos:pos + n]
+            x[:len(g)] *= g[:, None]
+            x[len(g):] = 0
+            st["pos"] += n
+            if st["pos"] >= f:
+                st["phase"], self.jingle_on_air = "play", True
+        elif st["phase"] == "play":
+            j = self._jg_read(st, n)
+            x[:] = 0
+            x[:len(j)] = j
+            if len(j) < n:  # its end: the stream comes back
+                self._jg_close(st)
+                st["phase"], st["pos"] = "up", 0
+        else:
+            g = _ramp(f, True)[pos:pos + n]
+            x[:len(g)] *= g[:, None]
+            st["pos"] += n
+            if st["pos"] >= f:
+                self._jg, self.jingle_on_air, self._jg_last = None, False, time.monotonic()
+        return (np.clip(x, -1, 32767 / 32768) * 32768).astype(np.int16).tobytes()
+
+    def _jg_open(self, path):
+        st = {"proc": None, "phase": "down", "pos": 0, "lead": 0}
+        try:
+            st["proc"] = subprocess.Popen(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
+                                           "-vn", "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1"],
+                                          stdout=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            RNS.log(f"Jingle {self.jingles.name(path)} on the stream", RNS.LOG_NOTICE)
+        except Exception as e:
+            RNS.log(f"Jingle {path} not played: {e}", RNS.LOG_WARNING)
+        return st
+
+    def _jg_read(self, st, n):
+        """n samples of the jingle (fewer at its end), the silence at its start skipped."""
+        while st["proc"]:
+            try:
+                raw = st["proc"].stdout.read(n * CHANNELS * 2)
+            except Exception:
+                raw = b""
+            j = np.frombuffer(raw[:len(raw) // (2 * CHANNELS) * 2 * CHANNELS], np.int16).reshape(-1, CHANNELS)
+            j = j.astype(np.float32) / 32768
+            if st["lead"] is not None and len(j) == n and st["lead"] < JINGLE_LEAD_MAX_S * SAMPLE_RATE \
+                    and np.abs(j).max() < SILENCE:
+                st["lead"] += n
+                continue
+            st["lead"] = None
+            return j
+        return np.zeros((0, CHANNELS), np.float32)
+
+    @staticmethod
+    def _jg_close(st):
+        if st and st["proc"]:
+            try:
+                st["proc"].kill()
+                st["proc"].stdout.close()
+            except Exception:
+                pass
+            st["proc"] = None
 
     # folder mode: ffmpeg decodes ahead, we pace on the output queue and overlap-add the tracks
     def _folder_loop(self):
@@ -1153,16 +1403,23 @@ class Source:
         while self.running:
             pl.shuffle = self.shuffle  # the GUI changes it live
             jg, f = self.jingles, None
+            if jg:
+                jg.plan(pl, live=True)  # list mode: the next jingle is a track of the list
             # a Play now or a restart goes first, the jingle after it
             jump = pl._forced is not None or self.resume is not None
-            if jg and not jump:
+            if jg and not jg.listed() and not jump and not jg.is_jingle(pl.current):  # never two jingles in a row
                 f = jg.pick(pl.current)
             self._is_jingle = f is not None
+            self._list_jingle = False
             if f is None:
                 old = pl.current
                 f = pl.next()
+                self._list_jingle = bool(f and jg and jg.is_jingle(f))
                 if f is not None and jg:
-                    jg.track(pl, old, f) if jump else jg.track()
+                    if self._list_jingle:
+                        jg.heard(f)
+                    else:
+                        jg.track(pl, old, f) if jump else jg.track()
             if f is None:
                 self.state = "no audio files"
                 time.sleep(10)
@@ -1421,7 +1678,7 @@ class Source:
         sr = SAMPLE_RATE
         fade = int(max(0, self.fade) * sr)
         mix = int(max(0, self.mix) * sr)
-        beats = 0 if self._is_jingle else int(max(0, self.beats or 0))  # a jingle mixes or fades, no beatmix
+        beats = 0 if self._is_jingle or self._list_jingle else int(max(0, self.beats or 0))  # a jingle mixes or fades, no beatmix
         trim = self.trim
         info = self._bpm_info(path) if beats else None
         tl, plan = self._tail, None
@@ -1762,6 +2019,7 @@ class Source:
 
     def stop(self):
         self.running = False
+        self._jg_close(getattr(self, "_jg", None))
         if self.proc:
             try:
                 self.proc.kill()
@@ -1943,6 +2201,7 @@ class Radio:
         self.banned = load_banned(self.storage)  # call IDs (identity hashes) not let in
         self.slots = 0  # max listeners, 0 = no limit
         self.show_name = ""  # transmission name (show/playlist), shown before the track
+        self.hide_titles = False  # listeners, chat, LXMF and page see only the show name
         self.lock = threading.Lock()
         self.encoders = {}
         self._half = None  # first 60 ms of a Steady packet
@@ -2093,8 +2352,11 @@ class Radio:
 
     @staticmethod
     def _stamp_child(d):
-        """A stamp made in a child process at low priority. In this process (one core on Windows)
-        it holds the GIL and the send loop stalls: gaps for the listeners."""
+        """A stamp made in a child process at low priority. In this process (one core on Windows and macOS)
+        it holds the GIL and the send loop stalls: gaps for the listeners. Elsewhere RNS uses worker
+        processes, so _await_stamp() makes it."""
+        if sys.platform not in ("win32", "darwin"):
+            return
         from RNS.Stamps import load_destination_stamp, store_destination_stamp
         material, value = d.stamp_material(), d.target_value
         if load_destination_stamp(d.hash, material, value) is not None:
@@ -2292,7 +2554,10 @@ class Radio:
         src = self.shown_source
         return (src.now_playing or "-" if src.folder else self.live_np(src)) if src else "-"
 
-    def now_playing_text(self):
+    def now_playing_text(self, public=True):
+        """What is on air as listeners see it; public=False: the real track (station GUI, admin)."""
+        if public and self.hide_titles:
+            return self.show_name or "-"
         t = self.track_text()
         return f"{self.show_name} | {t}" if self.show_name and t != "-" else t
 
@@ -2301,7 +2566,9 @@ class Radio:
             n = sum(1 for l in self.listeners.values() if l.state == "listening")
         src = self.shown_source
         np_ = (src.now_playing if src.folder else self.live_np(src)) if src else ""
-        if np_ and self.show_name:
+        if self.hide_titles:
+            np_ = self.show_name if src else ""
+        elif np_ and self.show_name:
             np_ = f"{self.show_name} | {np_}"
         m = {"v": __version__, "n": self.name[:48], "l": n, "s": self.slots, "np": np_[:112],
              "kb": quality_kb(), "air": self.on_air}
@@ -2566,21 +2833,27 @@ class Radio:
                 self._half = None
             if not active:
                 continue
-            packets = {}
+            packets, opus = {}, {}
             for lst in active:
                 ms = lst.packet_ms()
                 if ms > FRAME_MS and pair is None:
                     continue
                 key = (lst.profile, ms)
-                if key not in packets:
+                if key not in opus:
                     try:
                         enc = self._encoder(lst.profile, ms)
-                        data = enc.encode(pair if ms > FRAME_MS else frame)
-                        packets[key] = mp.packb({FIELD_FRAMES: CODEC_OPUS + bytes(data)})
+                        opus[key] = CODEC_OPUS + bytes(enc.encode(pair if ms > FRAME_MS else frame))
+                        enc.seq = (getattr(enc, "seq", -1) + 1) & 0xFF
                     except Exception as e:
                         RNS.log(f"Encode error: {e}", RNS.LOG_ERROR)
-                        packets[key] = None
-                data = packets[key]
+                        opus[key] = None
+                pkey = key + (lst.client,)
+                if pkey not in packets:
+                    msg = {FIELD_FRAMES: opus[key]}
+                    if lst.client and opus[key]:
+                        msg[FIELD_SEQ] = self.encoders[key].seq
+                    packets[pkey] = mp.packb(msg) if opus[key] else None
+                data = packets[pkey]
                 if not data or lst.link.status != RNS.Link.ACTIVE:
                     continue
                 if RNS.Packet(lst.link, data, create_receipt=False).send() is False:
@@ -2787,11 +3060,12 @@ def save_banned(storage, banned):
 def restart_save(radio, notify=None, new_identity=False):
     """For the station started next: on air?, track and position, announce times, who asked (LXMF hash).
     new_identity: only on air and track, the new identity announces as a new station."""
-    src = radio.source if radio.on_air else None
+    on = radio.on_air or radio.pending_source is not None  # waiting for its stamps counts as on air
+    src = (radio.source if radio.on_air else radio.pending_source) if on else None
     prog = src.track_progress() if src and getattr(src, "folder", None) else None
     try:
         with open(os.path.join(radio.storage, RESTART_FILE), "w", encoding="utf-8") as f:
-            json.dump({"t": time.time(), "on_air": radio.on_air, "track": src.now_path if prog else None,
+            json.dump({"t": time.time(), "on_air": on, "track": src.now_path if prog else None,
                        "pos": prog[0] if prog else 0, "last_announce": radio.last_announce,
                        "last_lxmf_announce": radio.last_lxmf_announce, "last_page_announce": radio.last_page_announce,
                        "last_notify": radio.lx.last_notify if radio.lx else 0, "notify": notify,
@@ -3044,7 +3318,7 @@ def main():
         where = ctl.start()
     except OSError as e:
         ctl, where = None, f"off ({e})"
-    has_src = a.url or a.folder or a.input
+    has_src = given_src = a.url or a.folder or a.input
     back = restart_load(radio)
     if back:
         RNS.log("Restarted" + (" with the new identity" if back.get("new_identity") else "") + ": " +
@@ -3061,7 +3335,8 @@ def main():
             print(f"  Not on air: {e}")
 
     print(f"\n  {s['name']}  " + (("on air" if radio.on_air else "preparing stamps, on air when ready")
-                                 if has_src else "off air: no source set"))
+                                 if has_src else "off air: was off air before the restart" if given_src
+                                 else "off air: no source set"))
     print(f"  Call this identity from Sideband / rnphone:  {radio.identity_hash}")
     print(f"  LXST destination: {radio.dest.hash.hex()}   LXMF: "
           + (radio.lxmf_hash if radio.lxmf_on else "off"))

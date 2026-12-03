@@ -77,6 +77,7 @@ class App:
         root.title(f"RADIO-LXST STATION v{rl.__version__}")
         root.configure(bg=BG)
         root.minsize(720, 590)
+        ui_common.UI_SIZE = ui_common.ui_size_from(self.s.get("ui_size"))
         apply_style(root)
 
         cfg = self.s["rnsconfig"] or None
@@ -90,6 +91,7 @@ class App:
                               storage=os.path.dirname(os.path.abspath(self.s["identity"])),
                               lxmf_on=bool(self.s["lxmf_on"]))
         self.radio.show_name = ctl.show_clean(self.s.get("show_name"))
+        self.radio.hide_titles = bool(self.s.get("hide_titles"))
         self.radio.master.configure(self.s)
         self._apply_announce()
 
@@ -113,6 +115,8 @@ class App:
         import station_remote
         self.radio.remote = station_remote.Remote(self.radio, self.ctl_st, self._admin_run)
         root.protocol("WM_DELETE_WINDOW", self.quit)
+        ui_common.restore_geometry(root, self.s.get("geometry"), self.s.get("zoomed"), None)
+        ui_common.track_geometry(root, self._geometry_changed)
         self.log(f"radio-lxst {rl.__version__} ready, identity {self.radio.identity_hash}")
         self.bars = (update_banner(root, self.status_row, rl.__version__, self.log), rns_watch(root, self.status_row))
         self._resume = None
@@ -139,8 +143,16 @@ class App:
         tk.Label(top, text="radio-lxst", bg=BG, fg=LCD, font=TITLE_FONT).pack(side="left")
         tk.Label(top, text="  internet radio over Reticulum", bg=BG, fg=DIM, font=UI_FONT).pack(side="left")
         ttk.Button(top, text="Remote control...", command=open_remote).pack(side="left", padx=(16, 0))
+        self.v_size = tk.StringVar(value=ui_common.UI_SIZE)
+        sz = ttk.Combobox(top, textvariable=self.v_size, values=list(ui_common.UI_SIZES), width=5, state="readonly")
+        sz.pack(side="right")
+        sz.bind("<<ComboboxSelected>>", lambda e: self._size_pick(self.v_size.get()))
+        tk.Label(top, text="UI size", bg=BG, fg=DIM, font=UI_FONT).pack(side="right", padx=(12, 4))
         self.v_theme = tk.StringVar(value=ui_common.THEME)
+        ttk.Button(top, text="Edit", width=5, command=lambda: ui_common.theme_editor(self.root, self._theme_saved)).pack(
+            side="right", padx=(4, 0))
         cb = ttk.Combobox(top, textvariable=self.v_theme, values=list(ui_common.THEMES), width=14, state="readonly")
+        cb.configure(postcommand=lambda: cb.configure(values=ui_common.theme_names()))
         cb.pack(side="right")
         cb.bind("<<ComboboxSelected>>", lambda e: self._theme_pick(self.v_theme.get()))
         tk.Label(top, text="Theme", bg=BG, fg=DIM, font=UI_FONT).pack(side="right", padx=(12, 4))
@@ -158,7 +170,7 @@ class App:
         # LCD display + VU meters
         lcd_wrap = tk.Frame(r, bg=EDGE, padx=2, pady=2)
         lcd_wrap.pack(fill="x", padx=8, pady=6)
-        self.lcd = tk.Canvas(lcd_wrap, height=self._lcd_h(), bg=LCD_BG, highlightthickness=0)
+        self.lcd = tk.Canvas(lcd_wrap, height=ui_common.px(self._lcd_h()), bg=LCD_BG, highlightthickness=0)
         self.lcd.pack(fill="x")
         self.lcd.wide = True  # badge and VU fill their columns
         self.lcd.bind("<Configure>", lambda e: self._draw_lcd())
@@ -191,7 +203,7 @@ class App:
         # longest Announce text: on air it counts down and the last button got squeezed
         self.b_ann.configure(text="Announce in 00:00")
         bar.update_idletasks()
-        self.root.minsize(max(720, bar.winfo_reqwidth() + 16), 590)
+        self.root.minsize(max(ui_common.px(720), bar.winfo_reqwidth() + 16), ui_common.px(590))
         self.b_ann.configure(text="Announce now")
         # admins: LXMF addresses that can send station commands by message, row under the buttons
         self.admin_row = tk.Frame(r, bg=BG)
@@ -260,6 +272,7 @@ class App:
         nb.add(self._tab_chat(nb), text="RRC Chat")
         nb.add(self._tab_input(nb), text="Input")
         nb.add(self._tab_playlist(nb), text="Playlist")
+        nb.add(self._tab_schedule(nb), text="Schedule")
         nb.add(self._tab_output(nb), text="Settings")
         nb.add(self._tab_replies(nb), text="Replies")
         nb.add(self._tab_page(nb), text="NomadNet")
@@ -288,10 +301,11 @@ class App:
 
     def _on_bar(self, ev):
         sb = self._seek_bar
-        if not sb or not sb[0][0] <= ev.x <= sb[0][1]:
+        x, y = ui_common.lcd_xy(ev)
+        if not sb or not sb[0][0] <= x <= sb[0][1]:
             return False
         by = self._bar_y()
-        return abs(ev.y - by) <= 8 or (sb[2] and WAVE_Y - WAVE_HALF - 3 <= ev.y <= by)
+        return abs(y - by) <= 8 or (sb[2] and WAVE_Y - WAVE_HALF - 3 <= y <= by)
 
     def _seek_click(self, ev):
         if not self._on_bar(ev):
@@ -299,7 +313,7 @@ class App:
         (bx0, bx1), dur, _ = self._seek_bar
         src = self.radio.source
         if src and getattr(src, "folder", None) and hasattr(src, "seek"):
-            src.seek((ev.x - bx0) / max(1, bx1 - bx0) * dur)
+            src.seek((ui_common.lcd_xy(ev)[0] - bx0) / max(1, bx1 - bx0) * dur)
 
     def _tab_listeners(self, nb):
         f = ttk.Frame(nb, padding=6)
@@ -318,6 +332,174 @@ class App:
         self.lst_info = ttk.Label(f, text="", style="Dim.TLabel")
         self.lst_info.pack(anchor="w", pady=(6, 0))
         return f
+
+    # Schedule: shows at set times (station_schedule, run by ctl_st so the terminal station has it too)
+    def _sched(self):
+        st = getattr(self, "ctl_st", None)
+        return st.schedule if st else None
+
+    def _tab_schedule(self, nb):
+        import station_schedule as sch
+        f = ttk.Frame(nb, padding=6)
+        self.sch_status = ttk.Label(f, text="", style="Dim.TLabel")
+        self.sch_status.pack(anchor="w", pady=(0, 6))
+        cols = ("on", "days", "start", "end", "show", "path")
+        box, self.sch_tree = ui_common.tree_box(f, columns=cols, show="headings", height=8)
+        for c, t, w in (("on", "On", 36), ("days", "Days", 110), ("start", "Start", 60), ("end", "End", 90),
+                        ("show", "Show name", 160), ("path", "File or folder", 320)):
+            self.sch_tree.heading(c, text=t)
+            self.sch_tree.column(c, width=w, anchor="center" if c in ("on", "start", "end") else "w")
+        ui_common.keep_columns(self.sch_tree, self.s, "schedule_fit", self.save)
+        box.pack(fill="both", expand=True)
+        self.sch_tree.bind("<Double-Button-1>", lambda ev: self._sch_edit(self._sch_sel()))
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(6, 0))
+        for text, cmd in (("Add...", lambda: self._sch_edit(None)), ("Edit...", lambda: self._sch_edit(self._sch_sel())),
+                          ("Remove", self._sch_remove), ("On / Off", self._sch_toggle),
+                          ("Start now", self._sch_now), ("End show now", self._sch_stop)):
+            ttk.Button(row, text=text, command=cmd).pack(side="left", padx=(0, 4))
+        ttk.Label(f, text="At its start time the show goes on air with a crossfade (only while on air), then the "
+                          "station goes back to its own source: a folder goes on with the track after the one the show "
+                          "cut (that same track again if it had just started). End: at a time, or when the file (every track of a folder, once) has played. "
+                          f"Days: {', '.join(sch.DAYS)}.",
+                  style="Dim.TLabel", wraplength=ui_common.px(860), justify="left").pack(anchor="w", pady=(8, 0))
+        self._sch_ver = -1
+        return f
+
+    def _sch_sel(self):
+        sel = self.sch_tree.selection()
+        sc = self._sched()
+        if not sel or sc is None:
+            return None
+        with sc.lock:
+            return next((dict(e) for e in sc.entries if e["id"] == sel[0]), None)
+
+    def _sch_fill(self):
+        import station_schedule as sch
+        sc = self._sched()
+        if sc is None or not hasattr(self, "sch_tree"):
+            return
+        st = sc.status()
+        self.sch_status.configure(text=st[:1].upper() + st[1:])
+        if sc.version == self._sch_ver:
+            return
+        self._sch_ver = sc.version
+        sel = self.sch_tree.selection()
+        self.sch_tree.delete(*self.sch_tree.get_children())
+        with sc.lock:
+            rows = [dict(e) for e in sc.entries]
+        for e in rows:
+            self.sch_tree.insert("", "end", iid=e["id"], values=(
+                "✓" if e["on"] else "", sch.days_text(e["days"]), e["start"], e["end"] or "its end",
+                e["show"], e["path"]))
+        keep = [i for i in sel if self.sch_tree.exists(i)]
+        if keep:
+            self.sch_tree.selection_set(keep)
+
+    def _sch_remove(self):
+        e, sc = self._sch_sel(), self._sched()
+        if e and sc:
+            sc.remove(e["id"])
+            self.log(f"Schedule: removed {sc.label(e)}")
+
+    def _sch_toggle(self):
+        e, sc = self._sch_sel(), self._sched()
+        if e and sc:
+            sc.set_on(e["id"], not e["on"])
+            self.log(f"Schedule: {sc.label(e)} {'off' if e['on'] else 'on'}")
+
+    def _sch_now(self):
+        e, sc = self._sch_sel(), self._sched()
+        if e and sc:
+            self.log(f"Schedule: {sc.start_show(e, 'by hand')}")
+
+    def _sch_stop(self):
+        sc = self._sched()
+        if sc:
+            self.log(f"Schedule: {sc.end_show('by hand')}")
+
+    def _sch_edit(self, e):
+        import station_schedule as sch
+        sc = self._sched()
+        if sc is None:
+            return
+        e = e or {"days": list(range(7)), "start": "21:00", "end": "22:00", "path": "", "show": "",
+                  "shuffle": False, "on": True}
+        top = tk.Toplevel(self.root)
+        top.title("Edit show" if e.get("id") else "New show")
+        top.configure(bg=BG)
+        top.transient(self.root)
+        f = ttk.Frame(top, padding=10)
+        f.pack(fill="both", expand=True)
+        v_days = [tk.BooleanVar(value=d in e["days"]) for d in range(7)]
+        v_start = tk.StringVar(value=e["start"])
+        v_end_mode = tk.StringVar(value="time" if e["end"] else "finish")
+        v_end = tk.StringVar(value=e["end"] or "22:00")
+        v_path = tk.StringVar(value=e["path"])
+        v_show = tk.StringVar(value=e["show"])
+        v_shuffle = tk.BooleanVar(value=e["shuffle"])
+        v_on = tk.BooleanVar(value=e["on"])
+
+        ttk.Label(f, text="Days").grid(row=0, column=0, sticky="w")
+        dr = ttk.Frame(f)
+        dr.grid(row=0, column=1, sticky="w", pady=2)
+        for d, v in enumerate(v_days):
+            ttk.Checkbutton(dr, text=sch.DAYS[d], variable=v).pack(side="left")
+        for text, days in (("Daily", range(7)), ("Mon-Fri", range(5)), ("Weekend", (5, 6))):
+            ttk.Button(dr, text=text, width=8,
+                       command=lambda days=days: [v.set(i in days) for i, v in enumerate(v_days)]).pack(side="left", padx=(6, 0))
+        ttk.Label(f, text="Start").grid(row=1, column=0, sticky="w")
+        sr = ttk.Frame(f)
+        sr.grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Entry(sr, textvariable=v_start, width=7).pack(side="left")
+        ttk.Label(sr, text="HH:MM, the track on air fades out", style="Dim.TLabel").pack(side="left", padx=6)
+        ttk.Label(f, text="End").grid(row=2, column=0, sticky="w")
+        er = ttk.Frame(f)
+        er.grid(row=2, column=1, sticky="w", pady=2)
+        ttk.Radiobutton(er, text="at", variable=v_end_mode, value="time").pack(side="left")
+        ttk.Entry(er, textvariable=v_end, width=7).pack(side="left", padx=(2, 12))
+        ttk.Radiobutton(er, text="when it has played (the file, or every track of the folder once)",
+                        variable=v_end_mode, value="finish").pack(side="left")
+        ttk.Label(f, text="Play").grid(row=3, column=0, sticky="w")
+        pr = ttk.Frame(f)
+        pr.grid(row=3, column=1, sticky="we", pady=2)
+        ttk.Entry(pr, textvariable=v_path, width=52).pack(side="left", fill="x", expand=True)
+        ttk.Button(pr, text="File...", command=lambda: v_path.set(filedialog.askopenfilename(
+            parent=top, title="Show file") or v_path.get())).pack(side="left", padx=(4, 0))
+        ttk.Button(pr, text="Folder...", command=lambda: v_path.set(filedialog.askdirectory(
+            parent=top, title="Show folder") or v_path.get())).pack(side="left", padx=(4, 0))
+        ttk.Label(f, text="Show name").grid(row=4, column=0, sticky="w")
+        nr = ttk.Frame(f)
+        nr.grid(row=4, column=1, sticky="w", pady=2)
+        ttk.Entry(nr, textvariable=v_show, width=30).pack(side="left")
+        ttk.Label(nr, text="the transmission name during the show (empty = unchanged)",
+                  style="Dim.TLabel").pack(side="left", padx=6)
+        orow = ttk.Frame(f)
+        orow.grid(row=5, column=1, sticky="w", pady=2)
+        ttk.Checkbutton(orow, text="Shuffle (folder)", variable=v_shuffle).pack(side="left")
+        ttk.Checkbutton(orow, text="On", variable=v_on).pack(side="left", padx=(12, 0))
+        err = tk.Label(f, text="", bg=BG, fg=AMBER, font=UI_FONT, anchor="w")
+        err.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        def save():
+            days = [d for d, v in enumerate(v_days) if v.get()]
+            if not days:
+                return err.configure(text="Choose at least one day")
+            path = v_path.get().strip()
+            if not sch.show_paths(path):
+                return err.configure(text="No audio file there: choose a file or a folder with tracks")
+            try:
+                new = sc.put({"id": e.get("id"), "days": days, "start": v_start.get(),
+                              "end": v_end.get() if v_end_mode.get() == "time" else "", "path": path,
+                              "show": v_show.get(), "shuffle": v_shuffle.get(), "on": v_on.get()})
+            except ValueError as ex:
+                return err.configure(text=f"{ex} (times as HH:MM)")
+            self.log(f"Schedule: {'changed' if e.get('id') else 'added'} {sc.label(new)}")
+            top.destroy()
+        br = ttk.Frame(f)
+        br.grid(row=7, column=1, sticky="e", pady=(8, 0))
+        ttk.Button(br, text="Save", command=save).pack(side="left")
+        ttk.Button(br, text="Cancel", command=top.destroy).pack(side="left", padx=(6, 0))
 
     # RRC chat
     NP_LABELS = {"off": "off", "track": "each track", "every": "every N min"}
@@ -583,6 +765,7 @@ class App:
         jg.grid(row=8, column=0, columnspan=3, sticky="w", padx=(20, 0), pady=(10, 2))
         self.v_jg_on = tk.BooleanVar(value=bool(self.s["jingle_on"]))
         self.v_jg_every = tk.StringVar(value=str(self.s["jingle_every"]))
+        self.v_jg_min = tk.StringVar(value=str(self.s["jingle_min"]))
         self.v_jg_order = tk.StringVar(value=self.s["jingle_order"])
         self.v_jg_show = tk.BooleanVar(value=bool(self.s["jingle_show"]))
         self.v_jg_folder = tk.StringVar(value=self.s["jingle_folder"])
@@ -590,7 +773,11 @@ class App:
         sb = ttk.Spinbox(jg, from_=1, to=99, increment=1, width=3, textvariable=self.v_jg_every)
         sb.pack(side="left", padx=(4, 2))
         sb.bind("<FocusOut>", lambda e: self.v_jg_every.set(str(self.s["jingle_every"])))
-        ttk.Label(jg, text="tracks", style="Dim.TLabel").pack(side="left", padx=(0, 14))
+        ttk.Label(jg, text="tracks or", style="Dim.TLabel").pack(side="left", padx=(0, 4))
+        sb = ttk.Spinbox(jg, from_=1, to=240, increment=5, width=4, textvariable=self.v_jg_min)
+        sb.pack(side="left", padx=(0, 2))
+        sb.bind("<FocusOut>", lambda e: self.v_jg_min.set(str(self.s["jingle_min"])))
+        ttk.Label(jg, text="min on a stream", style="Dim.TLabel").pack(side="left", padx=(0, 14))
         ttk.Radiobutton(jg, text="By name", variable=self.v_jg_order, value="name").pack(side="left")
         ttk.Radiobutton(jg, text="Random", variable=self.v_jg_order, value="random").pack(side="left", padx=(8, 14))
         ttk.Checkbutton(jg, text="Show in playlist", variable=self.v_jg_show).pack(side="left")
@@ -623,7 +810,7 @@ class App:
         for v in (self.v_shuffle, self.v_fade_on, self.v_fade, self.v_mix_on, self.v_mix, self.v_trim,
                   self.v_beat_on, self.v_beat_n, self.v_loop_out, self.v_loop_in, self.v_loop_n, self.v_loop_times):
             v.trace_add("write", lambda *a: self._apply_folder_opts())
-        for v in (self.v_jg_on, self.v_jg_every, self.v_jg_order, self.v_jg_show):
+        for v in (self.v_jg_on, self.v_jg_every, self.v_jg_min, self.v_jg_order, self.v_jg_show):
             v.trace_add("write", lambda *a: self._jg_apply())
         self._jg_info()
         return f
@@ -651,7 +838,8 @@ class App:
         text = ("Choose a folder of jingles (mp3, ogg, opus, flac, wav, m4a)" if not d else
                 f"Folder not found: {d}" if not os.path.isdir(d) else
                 "No audio files in this folder" if not n else
-                f"{n} jingle{'' if n == 1 else 's'}, played between the tracks of the folder playlist")
+                f"{n} jingle{'' if n == 1 else 's'}, played between the tracks of the folder playlist, "
+                f"or every {jg.minutes()} min on a stream")
         if self.jg_info.cget("text") != text:
             self.jg_info.configure(text=text)
 
@@ -705,24 +893,24 @@ class App:
         self.pl_tree.tag_configure("mix", foreground=AMBER, font=LCD_BOLD)
         self.pl_tree.tag_configure("jingle", foreground=DIM)
         self.pl_jg, self.pl_jg_key = [], None  # jingle rows drawn: [(after track index, name, on air)]
-        sb = ttk.Scrollbar(box, orient="vertical", command=self.pl_tree.yview)
-        self.pl_tree.configure(yscrollcommand=sb.set)
         arrows = ttk.Frame(box)
         arrows.pack(side="right", fill="y", padx=(4, 0))
         for text, step in (("▲", -1), ("▼", 1)):
             ttk.Button(arrows, text=text, width=3, command=lambda s=step: self._pl_move(s)).pack(fill="x", pady=(0, 4))
         # tracks from anywhere: they stay in their folders, only the list keeps them
         for text, cmd in (("+ Files", self._pl_add_files), ("+ Folder", self._pl_add_folder),
-                          ("+ Playlist", self._pl_add_playlist),
+                          ("+ Playlist", self._pl_add_playlist), ("+ Jingle", self._pl_add_jingle),
                           ("Remove", self._pl_remove), ("Clear", self._pl_clear)):
             ttk.Button(arrows, text=text, width=10, command=cmd).pack(fill="x", pady=(8 if text == "+ Files" else 0, 4))
-        sb.pack(side="right", fill="y")
+        ui_common.auto_scrollbars(box, self.pl_tree)
         self.pl_tree.pack(side="left", fill="both", expand=True)  # last: a narrow window squeezes the list, not the buttons
         self.pl_tree.bind("<ButtonPress-1>", self._pl_press)
         self.pl_tree.bind("<B1-Motion>", self._pl_motion)
         self.pl_tree.bind("<ButtonRelease-1>", self._pl_release)
-        ui_common.keep_columns(self.pl_tree, self.s, "playlist", self.save, "track")  # after the drag bindings
-        self.pl_tree.bind("<Double-Button-1>", lambda e: self._pl_play_now())
+        ui_common.keep_columns(self.pl_tree, self.s, "playlist", self.save, fill="track")  # after the drag bindings
+        self.pl_tree.bind("<Double-Button-1>", lambda e: self.pl_tree.identify_region(e.x, e.y) == "cell"
+                          and self._pl_play_now(), add="+")
+        ui_common.cell_tip(self.pl_tree, "track")
         play = (("Play now", self._pl_play_now), ("Queue next", self._pl_play_next),
                 ("Next track now", self._pl_skip), ("Set unplayed", self._pl_unplayed))
         sort = tuple(s and (s[0], lambda k=s[1], r=s[2]: self._pl_sort(k, r)) for s in PL_SORTS)
@@ -940,7 +1128,9 @@ class App:
             last = time.strftime(fmt, time.localtime(last))
         dur = (self._bpm().get(path) or {}).get("dur")
         length = (f"{int(dur // 60)}:{int(dur % 60):02d}" if dur < 3600 else hms(dur)) if dur else ""
-        return (n, pl.rel(path), length, self._pl_bpm(path), self._pl_gain(path), "✓" if now else "",
+        jg = getattr(getattr(self, "ctl_st", None), "jingles", None)
+        name = ("♪ " if jg and jg.is_jingle(path) else "") + pl.rel(path)
+        return (n, name, length, self._pl_bpm(path), self._pl_gain(path), "✓" if now else "",
                 pl.plays.get(path) or "", last or "")
 
     def _pl_gain(self, path):
@@ -994,7 +1184,8 @@ class App:
 
     def _pl_press(self, ev):
         row = self.pl_tree.identify_row(ev.y)
-        self._drag = None if self.pl_words or row not in self.pl_iid else row  # jingle rows stay put
+        cell = self.pl_tree.identify_region(ev.x, ev.y) == "cell"  # not a heading or a column edge
+        self._drag = None if self.pl_words or not cell or row not in self.pl_iid else row  # jingle rows stay put
         self._dragged = False
 
     def _pl_motion(self, ev):
@@ -1055,6 +1246,23 @@ class App:
     def _pl_add_folder(self):
         d = filedialog.askdirectory(title="Add a folder to the playlist")
         self._pl_add([d] if d else [])
+
+    def _pl_add_jingle(self):
+        """A jingle of the folder at random, in the list after the selected track (moved like a track)."""
+        pl = self._playlist()
+        if not pl:
+            return self._pl_add([])
+        jg = self.ctl_st.jingles
+        if not jg.files():
+            return self._pl_ask_show("Choose a jingle folder in Input first (Jingles every ... tracks).")
+        paths = self._pl_paths()
+        if not paths:
+            return self._pl_ask_show("Select a track, then press + Jingle again: the jingle goes after it.")
+        items = pl.items()
+        after = max(paths, key=lambda p: items.index(p) if p in items else -1)
+        f = jg.random_new(items)
+        at = pl.insert_after(f, after)
+        self.log(f"Playlist: jingle {jg.name(f)} added at {at}, after {pl.rel(after)}")
 
     def _pl_remove(self):
         pl, paths = self._playlist(), self._pl_paths()
@@ -1193,6 +1401,12 @@ class App:
         ttk.Label(row, text='show or playlist, live: "NAME | track"; empty = off',
                   style="Dim.TLabel").pack(side="left", padx=8)
         self.v_show.trace_add("write", lambda *a: self._show_later())
+        self.v_hide = tk.BooleanVar(value=bool(self.s.get("hide_titles")))
+        ttk.Checkbutton(row, text="Hide titles", variable=self.v_hide,
+                        command=self._hide_changed).pack(side="left", padx=(4, 0))
+        self.hide_warn = ttk.Label(row, text="", style="Dim.TLabel", foreground=AMBER)
+        self.hide_warn.pack(side="left", padx=6)
+        self._hide_warn()
 
         ttk.Label(f, text="Quality").grid(row=2, column=0, sticky="nw", pady=(10, 0))
         ttk.Radiobutton(f, text="Steady: 120 ms packets, up to 28 kbit/s (best on slow paths)",
@@ -1241,7 +1455,7 @@ class App:
             ttk.Button(self.id_row, text=text, command=cmd).pack(side="left", padx=(0, 4))
         ttk.Label(self.id_row, text=self.s["identity"], style="Dim.TLabel").pack(side="left", padx=(6, 0))
         self.id_ask = ttk.Frame(f)
-        self.id_ask_lbl = ttk.Label(self.id_ask, text="", foreground=AMBER, wraplength=460)
+        self.id_ask_lbl = ttk.Label(self.id_ask, text="", foreground=AMBER, wraplength=ui_common.px(460))
         self.id_ask_lbl.pack(anchor="w")
         btns = ttk.Frame(self.id_ask)
         btns.pack(anchor="w", pady=(4, 0))
@@ -1308,7 +1522,7 @@ class App:
                                 wrap="word", height=7, undo=True)
         self.rep_edit.pack(fill="both", expand=True)
         self.rep_edit.bind("<<Modified>>", self._rep_typed)
-        self.rep_ph = tk.Label(right, text="", bg=BG, fg=DIM, font=UI_FONT, anchor="w", justify="left", wraplength=520)
+        self.rep_ph = tk.Label(right, text="", bg=BG, fg=DIM, font=UI_FONT, anchor="w", justify="left", wraplength=ui_common.px(520))
         self.rep_ph.pack(fill="x", pady=(4, 0))
         # list rows: None = section title
         self.rep_rows = [None] + [k for k, _ in sl.REPLY_LABELS] + [None] + [k for k, _ in sl.RRC_LABELS]
@@ -1617,7 +1831,7 @@ class App:
         txt.pack(fill="both", expand=True, padx=8, pady=(8, 4))
         txt.insert("1.0", sp.load_custom(self.radio.storage) or sp.template(self.s))
         tk.Label(top, text="Placeholders, filled at each request: " + " ".join("{" + p + "}" for p in sp.PLACEHOLDERS),
-                 bg=BG, fg=DIM, font=UI_FONT, anchor="w", justify="left", wraplength=860).pack(fill="x", padx=8)
+                 bg=BG, fg=DIM, font=UI_FONT, anchor="w", justify="left", wraplength=ui_common.px(860)).pack(fill="x", padx=8)
         state = tk.Label(top, text="", bg=BG, fg=DIM, font=UI_FONT, anchor="w")
         row = ttk.Frame(top)
         row.pack(fill="x", padx=8, pady=6)
@@ -1749,7 +1963,7 @@ class App:
             if not url:
                 self.log("Set a stream URL in Input first")
                 return None
-            return rl.Source(url=url)
+            return rl.Source(url=url, jingles=self.ctl_st.jingles)
         if self.v_mode.get() == "line":
             dev = self.v_input.get().strip()
             if not dev:
@@ -1888,6 +2102,19 @@ class App:
         if name != ui_common.THEME:
             self.root.after_idle(self._retheme, name)  # not inside the combobox's own event
 
+    def _theme_saved(self, name):
+        """From the theme editor: rebuild even when it is the theme in use (its colours changed)."""
+        self.s["theme"] = name
+        self.save()
+        self.root.after_idle(self._retheme, name)
+
+    def _size_pick(self, size):
+        self.s["ui_size"] = size
+        self.save()
+        if size != ui_common.UI_SIZE:
+            ui_common.UI_SIZE = size
+            self.root.after_idle(self._retheme, ui_common.THEME)  # same rebuild as a new theme
+
     def _retheme(self, name):
         """New colours and fonts without a restart: the widgets are made again, audio, RNS and listeners go on."""
         self.save()  # the new widgets start from the settings
@@ -2009,14 +2236,14 @@ class App:
     def _sync_widgets(self, want):
         """Widgets back in line with the settings a command changed; their traces apply and save them."""
         names = {"gain_db": "v_gain", "limiter_on": "v_lim", "limiter_ceiling_db": "v_ceil", "norm_on": "v_norm",
-                 "norm_lufs": "v_norm_lufs", "name": "v_name", "show_name": "v_show", "frame_ms": "v_frame", "phone_60": "v_phone60",
+                 "norm_lufs": "v_norm_lufs", "name": "v_name", "show_name": "v_show", "hide_titles": "v_hide", "frame_ms": "v_frame", "phone_60": "v_phone60",
                  "announce_on_start": "v_ann_start", "announce_every_min": "v_ann_every", "lxmf_on": "v_lxmf",
                  "lxmf_every_h": "v_lxmf_every", "lxmf_admin": "v_lxmf_admin", "remote_shutdown": "v_remote_shut", "slots": "v_slots",
                  "auto_start": "v_auto", "mode": "v_mode", "url": "v_url", "folder": "v_folder",
                  "input_device": "v_input", "shuffle": "v_shuffle", "fade_on": "v_fade_on", "fade_s": "v_fade",
                  "mix_on": "v_mix_on", "mix_s": "v_mix", "trim_silence": "v_trim", "beat_on": "v_beat_on",
                  "beat_n": "v_beat_n", "loop_out": "v_loop_out", "loop_in": "v_loop_in", "loop_n": "v_loop_n",
-                 "loop_times": "v_loop_times", "jingle_on": "v_jg_on", "jingle_every": "v_jg_every",
+                 "loop_times": "v_loop_times", "jingle_on": "v_jg_on", "jingle_every": "v_jg_every", "jingle_min": "v_jg_min",
                  "jingle_order": "v_jg_order", "jingle_show": "v_jg_show", "jingle_folder": "v_jg_folder"}
         want = dict(want, monitor_device=want.get("monitor_device") or "Default")
         names["monitor_device"] = "v_mon_dev"
@@ -2268,6 +2495,24 @@ class App:
         self.radio.show_name = show
         self.save()
         self.log(f"Transmission name: {show}" if show else "Transmission name off")
+        self._hide_warn()
+
+    def _hide_changed(self):
+        on = self.v_hide.get()
+        self.radio.hide_titles = on
+        self.save()
+        self.log("Titles hidden: listeners see only the transmission name" if on else "Titles shown")
+        self._hide_warn()
+        if on and not self.radio.show_name:
+            from tkinter import messagebox
+            messagebox.showwarning("Hide titles", "There is no transmission name: listeners will see no title "
+                                   "at all, and !now / !last will not answer.\n\nSet a transmission name to show one.",
+                                   parent=self.root)
+
+    def _hide_warn(self):
+        if hasattr(self, "hide_warn"):
+            self.hide_warn.configure(text="no transmission name: no title at all"
+                                     if self.v_hide.get() and not ctl.show_clean(self.v_show.get()) else "")
 
     def _output_changed(self):
         self.save()
@@ -2313,6 +2558,8 @@ class App:
                 self.s[k] = int(v) if v.isdigit() and int(v) in ok else self.s[k]
             self.s["confirm_play"] = self.v_confirm.get()
             v = self.v_jg_every.get().strip()
+            m = self.v_jg_min.get().strip()
+            self.s["jingle_min"] = max(1, min(240, int(m))) if m.isdigit() else self.s["jingle_min"]
             self.s.update(jingle_on=self.v_jg_on.get(), jingle_show=self.v_jg_show.get(),
                           jingle_folder=self.v_jg_folder.get().strip(),
                           jingle_order=self.v_jg_order.get() if self.v_jg_order.get() in rl.JINGLE_ORDERS else "name",
@@ -2321,7 +2568,7 @@ class App:
             pass
         try:
             self.s.update({
-                "name": self.v_name.get(), "show_name": ctl.show_clean(self.v_show.get()), "mode": self.v_mode.get(), "url": self.v_url.get(),
+                "name": self.v_name.get(), "show_name": ctl.show_clean(self.v_show.get()), "hide_titles": self.v_hide.get(), "mode": self.v_mode.get(), "url": self.v_url.get(),
                 "folder": self.v_folder.get(), "shuffle": self.v_shuffle.get(),
                 "input_device": self.v_input.get(), "monitor_device": self._monitor_device(),
                 "frame_ms": int(self.v_frame.get()), "phone_60": self.v_phone60.get(), "announce_on_start": self.v_ann_start.get(),
@@ -2343,7 +2590,14 @@ class App:
     def log(self, msg):
         self.logq.put(f"[{time.strftime('%H:%M:%S')}] {msg}")
 
+    def _geometry_changed(self, geo, zoomed):
+        kv = {"zoomed": zoomed, **({"geometry": geo} if geo else {})}
+        self.s.update(kv)
+        ui_common.merge_json(SETTINGS, kv)
+
     def quit(self):
+        geo, zoomed = ui_common.window_place(self.root)
+        self.s.update({"zoomed": zoomed, **({"geometry": geo} if geo else {})})
         self.save()
         try:
             self.radio.stats.save()
@@ -2386,6 +2640,7 @@ class App:
 
         if self.tick % 4 == 0:
             self.mtab.tick(snap)
+            self._sch_fill()
         if self.tick % 4 == 0 and self.radio.page:
             pg = self.radio.page
             if pg.visits.total:
@@ -2464,7 +2719,7 @@ class App:
     def _wave_pick(self):
         self.s["waveform"] = self.v_wave.get()
         self.save()
-        self.lcd.configure(height=self._lcd_h())
+        self.lcd.configure(height=ui_common.px(self._lcd_h()))
         self._draw_lcd()
 
     def _spectrum_pick(self):
@@ -2493,8 +2748,7 @@ class App:
             return
         if not hasattr(self, "spectrum"):
             self.spectrum = ui_common.Spectrum(rl.SAMPLE_RATE)
-        f = tkfont.nametofont(ui_common.LCD_FONT)
-        x0 = 12 + max(f.measure(t) for t in text_rows) + 24
+        x0 = 12 + max(ui_common.text_w(ui_common.LCD_FONT, t) for t in text_rows) + 24
         keep = getattr(self, "_spec_x0", (0, 0))
         x0 = max(x0, keep[1]) if keep[0] == w else x0  # no jumping when a row gets shorter
         self._spec_x0 = (w, x0)
@@ -2507,12 +2761,17 @@ class App:
         return x0, top
 
     def _draw_lcd(self):
+        self._paint_lcd()
+        ui_common.lcd_scale(self.lcd)
+
+    def _paint_lcd(self):
+        """The display at 100%: _draw_lcd grows it to the UI size."""
         c = self.lcd
         c.delete("all")
-        w = c.winfo_width() or 600
+        w, h = ui_common.lcd_size(c, self._lcd_h())
         snap = getattr(self, "snap", None) or self.radio.snapshot()
         on = snap["on_air"]
-        ui_common.draw_theme_fx(c, w, c.winfo_height() or self._lcd_h(), on)
+        ui_common.draw_theme_fx(c, w, h, on)
 
         name = (self.radio.name or "radio-lxst")[:34]
         c.create_text(12, 18, text=name, anchor="w", fill=LCD if on else LCD_DIM, font=LCD_BIG)
@@ -2552,7 +2811,7 @@ class App:
             c.create_text(12, 44 + i * 18, text=t, anchor="w", fill=LCD if on else LCD_DIM, font=LCD_FONT,
                           tags=("cid",) if i == 0 else ())
         spec = self._draw_spectrum(c, w, lines, self.radio.spec_frame if on and max(snap["levels"]) > 0 else None, on)
-        ui_common.draw_separators(c, w, c.winfo_height() or self._lcd_h(), spec)
+        ui_common.draw_separators(c, w, h, spec)
         # MON in its own cell under the VU column
         c.create_line(w - 102, ui_common.BAND_Y, w - 102, ui_common.BAND_SEP_Y,
                       fill=ui_common.mix_color(LCD_DIM, LCD_BG, 0.35))
@@ -2560,7 +2819,7 @@ class App:
         # bottom band, full width: track row with MON at its end, waveform in its own section, progress bar
         ty = ui_common.BAND_TEXT_Y
         if snap["stamps_ready"]:
-            ui_common.draw_track(c, ty, w - 110, self.radio.now_playing_text() if on else snap["now_playing"],
+            ui_common.draw_track(c, ty, w - 110, self.radio.now_playing_text(public=False) if on else snap["now_playing"],
                                  self.radio.show_name, on, self.tick // 2)
         else:
             band = (f"STAMPS  preparing {snap['stamps_done']}/{snap['stamps_total']}" +

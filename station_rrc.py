@@ -323,6 +323,13 @@ class StationChat:
         key = sl.RRC_COMMANDS.get(cmd)
         if not key:
             return  # not ours: other bots in the room use ! too
+        if self.radio.hide_titles and key in ("rrc_now", "rrc_last", "rrc_top"):
+            if key == "rrc_top":
+                key = "rrc_top_off"
+            elif not self.radio.show_name:
+                return  # titles hidden and no show name: nothing to tell
+            else:
+                key = "rrc_now"  # the show name only, no list of tracks
         now = time.time()
         while self._cmd_times and now - self._cmd_times[0] > 60:
             self._cmd_times.popleft()
@@ -663,7 +670,7 @@ class StationChat:
                     self._cmd(f"/who {self.room}", "who")
                 np_ = r.now_playing_text() if r.on_air else ""
                 np_ = "" if np_ in ("-", "") else np_
-                if np_ and getattr(r.shown_source, "jingle_on_air", False):
+                if np_ and getattr(r.shown_source, "jingle_now", False):
                     np_ = last_np or ""  # a jingle is not a track: not said, not in the history
                 if np_ and (not self.history or self.history[-1][1] != np_):
                     self.history.append((time.time(), np_))
