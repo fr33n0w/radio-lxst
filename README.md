@@ -1,8 +1,12 @@
 # radio-lxst
 
+> ## ⚠ License: source-available, not open source
+> **Use it and share it unchanged. No modified versions, forks, ports or rewrites, no sale. Unofficial builds may not call themselves radio-lxst or announce as radio-lxst stations.**
+> Read the [radio-lxst License](LICENSE) before you use the code.
+
 Internet radio over [Reticulum](https://reticulum.network). Put a web radio stream, a folder of music or a live sound card input on the air, and listeners tune in by **calling** the station, like a phone call, with [LXST](https://pypi.org/project/lxst/): from the radio-lxst player, Sideband, Columba or rnphone.
 
-Version 0.9 · [Reticulum License](LICENSE)
+Version 0.9 · [radio-lxst License](LICENSE)
 
 **Install guide (PDF):** [English](docs/radio-lxst_Install_Guide_EN.pdf) · [Italiano](docs/radio-lxst_Guida_Installazione_IT.pdf) - Windows, Linux, Raspberry Pi, Android, station and player, themes, Sideband/Columba/rnphone, LXMF commands, remote administration (admins, commands by message, the remote control), updates and common errors.
 
@@ -356,6 +360,7 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 
 ## How it works
 
+- radio-lxst is the first broadcast station on LXST. LXST calls are one to one, so a radio-lxst station answers many calls at once and sends the same stream to every listener. Public since version 0.1 (18 November 2026).
 - The station announces up to three destinations from one identity, 5 s apart: `lxst.telephony` (the number to call), `radiolxst.station` (only name, version and quality: it says the station exists) and, with LXMF on, `lxmf.delivery` (its name in Sideband, messages) every few hours only.
 - ffmpeg decodes stream and files, the sound card input is read directly; radio-lxst encodes Opus once per quality in use and sends the same frames to every listener on that quality.
 - Announces never carry what changes. The players ask each station for its state (on air, listeners, track or "Live streaming", slots) with a `status` request over a Link: every 3 min per station heard in the last day, one at a time, and with **Refresh**; a station that does not reply is asked less and less often (6, 12, 24, 48 min, then every hour: each try may send a path request across the network) until it answers or announces again; the station playing tells it inside the call instead. A station that does not answer shows "no reply". The station answers 120 status requests a minute at most. Stations before 0.4 still put their state in the announce and are read from there.
@@ -672,4 +677,6 @@ Whoever runs a station is solely responsible for what it broadcasts and must hol
 
 ## License
 
-Released under the **Reticulum License**, the same license as [Reticulum](https://github.com/markqvist/Reticulum): free to use, modify and share, but not in systems meant to harm people and not for AI/ML training datasets or models. Full text in [LICENSE](LICENSE).
+**radio-lxst License**, source-available (not open source): free to use and to share unchanged, citing the original project. Modified versions, forks, ports or rewrites (also into other languages, also with automated tools) and sale only with the author's written permission. The name radio-lxst, its logo, icons and protocol identifiers (the radiolxst.station destination and the radiolxst call fields) are for official releases only: other builds may not use them or present themselves as radio-lxst. LXST is a separate project by Mark Qvist ([LXST](https://github.com/markqvist/LXST), CC BY-NC-ND 4.0) and its name is not claimed; [Reticulum](https://github.com/markqvist/Reticulum) and [LXMF](https://github.com/markqvist/LXMF), also by Mark Qvist, are under the Reticulum License. Not for systems meant to harm people, not for piracy, not for AI/ML training. Fixes and ideas are welcome as issues and pull requests. The libraries it uses (Reticulum, LXMF, LXST, numpy...) keep their own licenses. Full text in [LICENSE](LICENSE).
+
+From 11 December 2026 the code in this repository is under the radio-lxst License. Copies of version 0.9 or earlier taken before that date keep the Reticulum License they were released with.
