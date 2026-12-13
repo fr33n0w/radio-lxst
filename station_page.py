@@ -306,16 +306,20 @@ def values(radio, settings):
     if on:
         slots = f" / {radio.slots}" if radio.slots else ""
         show = getattr(radio, "show_name", "")
+        info = radio.info_text() if hasattr(radio, "info_text") else ""  # album (year) - genre, from the tags
+        info = f"`F{GREY}{esc(info)}`f\n" if info else ""
         now = ((f"`F{GREY}Show`f `F{accent(pal)}`!{esc(show)}`!`f\n" if show else "") +
-               ("" if hide else f"`F{GREY}Now playing`f\n`F{WHITE}`!{esc(np_ or 'live')}`!`f\n") +
+               ("" if hide else f"`F{GREY}Now playing`f\n`F{WHITE}`!{esc(np_ or 'live')}`!`f\n{info}") +
                f"`F{GREY}Listeners`f {snap['listeners']}{slots}   `F{GREY}On air for`f {_dur(snap['uptime'])}")
     else:
         now = f"`F{GREY}The station is resting: send \"subscribe\" by LXMF to know when it is back`f"
     lx = radio.lxmf_hash
     listen = (f"`F{GREY}Call ID`f\n`F{accent(pal)}`!{radio.identity_hash}`!`f\n\n"
-              f"`!radio-lxst client`!  `F{GREY}add the Call ID`f\n"
+              f"`!radio-lxst player`!  `F{GREY}PC or Android, add the Call ID`f\n"
               f"`!rBrowser2`!  `F{GREY}Radio tab`f\n"
-              f"`!Sideband, Columba, rnphone`!  `F{GREY}call the Call ID`f")
+              f"`!Sideband, Columba, rnphone`!  `F{GREY}call the Call ID`f\n\n"
+              f"`F{GREY}Get the player: PC`f https://github.com/fr33n0w/radio-lxst\n"
+              f"`F{GREY}Android (APK)`f https://github.com/fr33n0w/radio-lxst/releases/latest")
     if radio.lxmf_on:
         listen += (f"\n\n`F{GREY}LXMF`f  `[Message the station`lxmf@{lx}]\n"
                    f"`F{GREY}send`f help`F{GREY},`f info `F{GREY}or`f subscribe `F{GREY}for a message when it goes on or off air`f")

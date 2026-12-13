@@ -3,8 +3,10 @@
 
 import os
 import sys
+import re
 import json
 import time
+import zlib
 import types
 import random
 import signal
@@ -25,10 +27,13 @@ except Exception:
     sys.modules["pycodec2"] = types.ModuleType("pycodec2")
 
 import bpm as bpmdet
+import radio_client  # noqa: F401  (announce stamps out of this process, before any Destination)
 import master as mastering
 
 from LXST.Codecs import Opus
 from LXST.Codecs.libs.pyogg import opus, OpusEncoder
+
+NO_CONSOLE = 0x00000008 if sys.platform == "win32" else 0  # DETACHED_PROCESS: no conhost per child
 
 
 def keep_path():
@@ -58,7 +63,7 @@ def keep_path():
 
 keep_path()
 
-__version__ = "0.9"
+__version__ = "1.0"
 
 APP_NAME = "lxst"
 ASPECT = "telephony"
@@ -72,6 +77,21 @@ ANNOUNCE_MIN_GAP = 600   # seconds between any two announces (manual, on air, st
 STATUS_MAX_PER_MIN = 120  # status requests answered per minute, all askers together
 ANNOUNCE_SPACING = 5     # seconds between the announces of one round
 LXMF_MIN_EVERY_H = 1     # LXMF address announce, hours
+LYRICS_MAX_PER_MIN = 6   # lyrics requests answered per listener per minute
+VOTES_MAX_PER_MIN = 10   # likes / dislikes per listener per minute
+RELAY_VOTES_MAX_PER_MIN = 60  # votes a relay passes on for all its listeners, per minute
+COVERS_MAX_PER_MIN = 20  # pictures a listener may ask for per minute (each once, then cached)
+COVERS_HD_MAX_PER_MIN = 30  # big versions (zoom window): asked again every 2 s while made or fetched (relay)
+HEARTS_MAX_PER_MIN = 6   # heart on / off per listener per minute
+RELAY_HEARTS_MAX_PER_MIN = 60
+COMMENTS_MAX_PER_MIN = 3  # comments written per listener per minute
+RELAY_COMMENTS_MAX_PER_MIN = 30
+COMMENT_READS_MAX_PER_MIN = 30  # comment pages asked per listener per minute (a relay: 4x)
+PAGE_READS_MAX_PER_MIN = 6  # NomadNet page asked by a player over its listening link (a relay: 4x)
+PAGE_MAX = 32768  # characters of that page sent at most
+PAGE_CHUNK = 340  # bytes per piece when a player asks the page in pieces: answer fits one link packet
+PAGE_CHUNK_KEEP_S = 120  # the page rendered for the first piece serves the next ones this long
+VOTE_GRACE_S = 30        # the track that just ended can still be voted this long
 NAME_RETRY = 30          # seconds between name lookups of a listener still unnamed
 FIELD_SIGNALLING = 0x00
 FIELD_FRAMES = 0x01
@@ -114,6 +134,10 @@ def quality_kb():
 # LXST phones (Sideband, rnphone, Columba) get the standard 60 ms Opus packets: Columba's decoder holds 60 ms at most
 PHONE_FRAME_MS = 60
 STEADY_MS = 120  # what a client gets when it asks for Steady
+# LoRa (experimental): 3 Opus frames of 120 ms in one packet, ~2.8 packets/s, 8 kHz mono at most 6 kbit/s
+LORA_MS = 360
+LORA_FRAMES = LORA_MS // STEADY_MS
+LORA_BPS = 6000
 ANSWER_DELAY = 1.0
 AUDIO_EXTS = (".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a", ".aac")
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -124,9 +148,10 @@ PROFILE_MAP = {
     0x10: Opus.PROFILE_AUDIO_MIN, 0x20: Opus.PROFILE_AUDIO_MIN, 0x30: Opus.PROFILE_AUDIO_LOW,
     0x40: Opus.PROFILE_AUDIO_MEDIUM, 0x50: Opus.PROFILE_AUDIO_HIGH, 0x60: Opus.PROFILE_AUDIO_HIGH,
     0x70: Opus.PROFILE_AUDIO_MEDIUM, 0x80: Opus.PROFILE_AUDIO_MEDIUM,
+    0x90: Opus.PROFILE_AUDIO_MEDIUM, 0xA0: Opus.PROFILE_AUDIO_HIGH,  # LXST 0.6.2 stream modes (receive only)
 }
 CALLER_PROFILE_NAMES = {0x10: "ULBW", 0x20: "VLBW", 0x30: "LBW", 0x40: "MQ",
-                        0x50: "HQ", 0x60: "SHQ", 0x70: "ULL", 0x80: "LL"}
+                        0x50: "HQ", 0x60: "SHQ", 0x70: "ULL", 0x80: "LL", 0x90: "BLST", 0xA0: "HQST"}
 DEFAULT_PROFILE = Opus.PROFILE_AUDIO_MEDIUM
 
 
@@ -162,6 +187,14 @@ class RadioOpus(Opus):
         self.bitrate_ceiling = self.profile_bitrate_ceiling(self.profile)
         b = min(self.max_bytes_per_frame(self.bitrate_ceiling, frame_duration_ms), self.MAX_FRAME_BYTES)
         self.opus_encoder.set_max_bytes_per_frame(b)
+
+
+class LoraOpus(RadioOpus):
+    """RadioOpus held to LORA_BPS: 3 frames fit one Link packet with room to spare."""
+
+    def update_bitrate(self, frame_duration_ms):
+        self.bitrate_ceiling = LORA_BPS
+        self.opus_encoder.set_max_bytes_per_frame(self.max_bytes_per_frame(LORA_BPS, frame_duration_ms))
 
 
 class Limiter:
@@ -222,12 +255,14 @@ def pcm_frame(src, pcm):
     return np.frombuffer(pcm, dtype=np.int16).reshape(FRAME_SAMPLES, CHANNELS) / (32768.0 * getattr(src, "headroom", 1.0))  # in the storage dir: one line per change of track with beatmix on
 
 
-def list_audio(folder):
-    """Audio files of the folder and all its subfolders, in path order."""
+def list_audio(folder, skip=()):
+    """Audio files of the folder and all its subfolders, in path order; skip = subfolders left out (absolute)."""
     out = []
+    skip = {os.path.normcase(os.path.abspath(d)) for d in skip}
     for root, dirs, files in os.walk(folder):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        out += [os.path.join(root, f) for f in files if f.lower().endswith(AUDIO_EXTS)]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__MACOSX"
+                   and os.path.normcase(os.path.join(root, d)) not in skip]
+        out += [os.path.join(root, f) for f in files if f.lower().endswith(AUDIO_EXTS) and not f.startswith("._")]  # ._ = macOS metadata, no audio
     return sorted(out, key=lambda p: os.path.relpath(p, folder).lower())
 
 
@@ -309,6 +344,7 @@ class Playlist:
         self.order = []      # absolute paths
         self.extra = None    # files and folders added from outside the folder (absolute), None = not loaded
         self.removed = set()  # tracks taken out of the list by hand (the files stay on disk)
+        self.skip = []       # subfolders left out of the list (absolute), saved per folder
         self.current = None  # last track picked by next()
         self._idx = 0        # its index, used if it leaves the list
         self._forced = None  # play_now() target
@@ -323,6 +359,11 @@ class Playlist:
 
     @staticmethod
     def _under(path, root):
+        prefix = os.path.join(root, "")
+        if path.startswith(prefix):  # the usual case, without commonpath: called for every track of a list
+            rest = path[len(prefix):]
+            if not (os.altsep and os.altsep in rest) and ".." not in rest.split(os.sep):
+                return True
         try:
             return os.path.commonpath([os.path.normcase(path), os.path.normcase(root)]) == os.path.normcase(root)
         except ValueError:  # other drive
@@ -330,6 +371,11 @@ class Playlist:
 
     def rel(self, path):
         """Name shown: path in the folder; added tracks as <added folder>/... or the file name."""
+        prefix = os.path.join(self.folder, "")
+        if path.startswith(prefix):  # the usual case, without relpath: thousands of rows per list
+            rest = path[len(prefix):]
+            if rest and not (os.altsep and os.altsep in rest) and ".." not in rest.split(os.sep):
+                return rest
         if self._under(path, self.folder):
             return os.path.relpath(path, self.folder)
         for e in self.extra or ():
@@ -361,6 +407,7 @@ class Playlist:
             saved = self._load().get(self.folder, {}) if saved is None else saved
             self.extra = list(saved.get("extra", []))
             self.removed = {os.path.join(self.folder, r) for r in saved.get("removed", [])}
+            self.skip = [os.path.join(self.folder, r) for r in saved.get("skip", [])]
             self.auto_jingles = {os.path.join(self.folder, r) for r in saved.get("auto_jingles", [])}
 
     def add(self, paths):
@@ -413,6 +460,24 @@ class Playlist:
             self._idx, self._forced = 0, None
             self._changed()
 
+    def excluded(self):
+        with self.lock:
+            self._load_lists()
+            return list(self.skip)
+
+    def exclude(self, path, on=True):
+        """Leave a subfolder of the folder out of the list (on) or take it back; False if nothing changed."""
+        path = os.path.abspath(path)
+        with self.lock:
+            self._load_lists()
+            have = [d for d in self.skip if os.path.normcase(d) == os.path.normcase(path)]
+            if on == bool(have):
+                return False
+            self.skip = [d for d in self.skip if d not in have] + ([path] if on else [])
+        self.rescan()
+        self.save()
+        return True
+
     def remove_added(self, path):
         """Forget a file or folder added from outside, with its tracks; the files stay on disk."""
         with self.lock:
@@ -441,6 +506,8 @@ class Playlist:
                 entry["extra"] = list(self.extra)
             if self.removed:
                 entry["removed"] = sorted(self._key(p) for p in self.removed)
+            if self.skip:
+                entry["skip"] = [os.path.relpath(d, self.folder) for d in self.skip]
             if self.auto_jingles:
                 entry["auto_jingles"] = sorted(self._key(p) for p in self.auto_jingles)
         folders = self._load()
@@ -509,9 +576,9 @@ class Playlist:
         saved = self._load().get(self.folder, {})
         with self.lock:
             self._load_lists(saved)
-            extra, removed = list(self.extra), set(self.removed)
+            extra, removed, skip = list(self.extra), set(self.removed), list(self.skip)
         try:
-            files = list_audio(self.folder)
+            files = list_audio(self.folder, skip)
         except OSError:
             files = []
         for e in extra:  # added from outside: a missing one is skipped, not forgotten (unplugged disk)
@@ -916,6 +983,16 @@ class Jingles:
         return []
 
 
+def _hex32(s):
+    """A 32 hex digit hash, nothing else."""
+    return len(s) == 32 and all(c in "0123456789abcdefABCDEF" for c in s)
+
+
+def _plain(s, n):
+    from radio_client import plain
+    return plain(s, n)
+
+
 def _ramp(n, up):
     # equal-power curve: a crossfade keeps the loudness steady
     t = (np.arange(n, dtype=np.float32) + 0.5) / max(1, n)
@@ -1012,7 +1089,7 @@ def _intro_beat(path, bpm, beat, limit=60, diag=None, n=0):
         out = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-t", str(limit), "-i",
                               path, "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1"],
                              capture_output=True, timeout=30,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                             creationflags=NO_CONSOLE).stdout
     except Exception:
         return None
     x = np.frombuffer(out[:len(out) // 4 * 4], np.float32)
@@ -1138,6 +1215,23 @@ def tag_title(tags, name):
     return f"{artist} - {t.get('title') or name}"
 
 
+TAG_INFO_MAX = {"al": 64, "yr": 4, "gn": 32}
+
+
+def tag_info(tags):
+    """Album, year and genre from the tags only (never the file name): {'al', 'yr', 'gn'}, the ones present."""
+    t = {str(k).lower(): " ".join(str(v).split()) for k, v in (tags or {}).items() if str(v).strip()}
+    out = {}
+    if t.get("album"):
+        out["al"] = t["album"]
+    y = re.search(r"\b(1[89]\d\d|20\d\d)\b", t.get("date") or t.get("year") or t.get("originaldate") or "")
+    if y:
+        out["yr"] = y.group(1)
+    if t.get("genre"):
+        out["gn"] = t["genre"]
+    return {k: _plain(_tag_text(v), TAG_INFO_MAX[k]) for k, v in out.items()}
+
+
 def _cyrillic_bytes(b):
     """Windows-1251 Russian text: whole words of bytes over 0xBF (Western text has a few accents in ASCII words)."""
     letters = [c for c in b if c >= 0xC0 or 0x41 <= c <= 0x5A or 0x61 <= c <= 0x7A]
@@ -1168,7 +1262,7 @@ def ffprobe_json(args, timeout):
     """ffprobe -of json with the tags' bytes as they are (its default turns non UTF-8 into "?")."""
     out = subprocess.run(["ffprobe", "-v", "error", *args[:-1], "-of", "json=sv=ignore", args[-1]],
                          capture_output=True, timeout=timeout,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                         creationflags=NO_CONSOLE).stdout
     fmt = json.loads(out.decode("utf-8", "surrogateescape") or "{}").get("format") or {}
     if isinstance(fmt.get("tags"), dict):
         fmt["tags"] = {k: _tag_text(v) for k, v in fmt["tags"].items()}
@@ -1227,6 +1321,7 @@ class Source:
         self.headroom = FOLDER_HEADROOM if folder else 1.0
         self.now_playing = ""
         self.now_path = None  # folder: file on air now
+        self.now_info = {}  # folder: album / year / genre of it from its tags (tag_info)
         self.state = "starting"
         self.running = True
         self.proc = None
@@ -1246,8 +1341,9 @@ class Source:
             try:
                 tags = ffprobe_json(["-user_agent", UA, "-show_entries", "format_tags=icy-name,StreamTitle",
                                      self.url], 20).get("tags") or {}
-                self.stream_name = str(tags.get("icy-name") or self.stream_name).strip()[:64]
-                title = str(tags.get("StreamTitle") or "").strip().strip("-").strip()[:64]
+                # from a server on the internet: one line, no control or direction characters
+                self.stream_name = _plain(str(tags.get("icy-name") or self.stream_name), 64)
+                title = _plain(str(tags.get("StreamTitle") or ""), 64).strip("-").strip()
                 if title != self.stream_title:
                     self.stream_title = title
                     self.now_playing = title or "live stream"
@@ -1280,6 +1376,7 @@ class Source:
         # the track sits after what is still queued: output buffer + frame queue
         wait = (self._cur - self._flushed) / SAMPLE_RATE + len(self.frames) * FRAME_MS / 1000
         self.now_playing, self.now_path, self.state = name, path, "playing"
+        self.now_info = getattr(self, "_next_info", {}) if path else {}
         self.track_dur, self._track_t0, self._track_lead = self._next_dur, time.monotonic() + wait, lead
         self.jingle_on_air, self.list_jingle_on_air = self._is_jingle, self._list_jingle
         if self._is_jingle or self._list_jingle:  # not a track: no played mark, not in the stats
@@ -1301,7 +1398,7 @@ class Source:
                    "-f", "s16le", "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "pipe:1"]
             try:
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                             creationflags=NO_CONSOLE)
                 while self.running:
                     chunk = self.proc.stdout.read(FRAME_BYTES)
                     if len(chunk) < FRAME_BYTES:
@@ -1357,7 +1454,7 @@ class Source:
         try:
             st["proc"] = subprocess.Popen(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
                                            "-vn", "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1"],
-                                          stdout=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                          stdout=subprocess.PIPE, creationflags=NO_CONSOLE)
             RNS.log(f"Jingle {self.jingles.name(path)} on the stream", RNS.LOG_NOTICE)
         except Exception as e:
             RNS.log(f"Jingle {path} not played: {e}", RNS.LOG_WARNING)
@@ -1593,7 +1690,7 @@ class Source:
         for k in range(ALIGN_PASSES):
             try:
                 raw = subprocess.run(_track_cmd(path, plan, need / sr), capture_output=True,
-                                     timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                                     timeout=20, creationflags=NO_CONSOLE).stdout
             except Exception as e:
                 d["align"] = f"render failed: {e}"
                 return plan
@@ -1741,7 +1838,7 @@ class Source:
             cmd[i:i] = ["-ss", f"{skip:.3f}"]
         try:
             self.proc = proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                                creationflags=NO_CONSOLE)
         except FileNotFoundError:
             self.state = "ffmpeg not found"
             RNS.log("ffmpeg not found in PATH", RNS.LOG_ERROR)
@@ -1749,6 +1846,7 @@ class Source:
             return False
         self._next_dur, tags = probe_track(path)
         shown = tag_title(tags, name)
+        self._next_info = {} if self._is_jingle or self._list_jingle else tag_info(tags)
         if plan:
             mix_at, win = tl["at"], int(round(tl["n"] * 60 / tl["bpm"] * sr))
             a = mix_at - self._flushed
@@ -1994,7 +2092,7 @@ class Source:
         cmd[i:i] = ["-ss", f"{t:.3f}"]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                    creationflags=NO_CONSOLE)
         except Exception as e:
             RNS.log(f"Seek failed: {e}", RNS.LOG_WARNING)
             return None
@@ -2149,9 +2247,12 @@ class Listener:
         self.failed = 0
         self.client = False  # a radio-lxst client (sent its name in the call): takes packets longer than 60 ms
         self.steady = False  # the client asked for Steady (120 ms) whatever the station sends
+        self.lora = False    # the client asked for LoRa packets (LORA_MS)
         self.app = ""  # program and version the client sent (radio-lxst 0.8+)
 
     def packet_ms(self):
+        if self.client and self.lora:
+            return LORA_MS
         if self.client and self.steady:
             return STEADY_MS
         return PACKET_MS if self.client or not PHONE_60 else PHONE_FRAME_MS
@@ -2168,7 +2269,7 @@ class Listener:
         from station_lxmf import lxmf_hash, lxmf_name
         self.name_tried = time.time()
         if self.identity and not self.user and not self.user_sent:
-            self.user = lxmf_name(lxmf_hash(self.identity))[:32]
+            self.user = _plain(lxmf_name(lxmf_hash(self.identity)), 32)
 
 
 class Radio:
@@ -2202,6 +2303,19 @@ class Radio:
         self.slots = 0  # max listeners, 0 = no limit
         self.show_name = ""  # transmission name (show/playlist), shown before the track
         self.hide_titles = False  # listeners, chat, LXMF and page see only the show name
+        self.send_lyrics = False  # players with Lyrics on get them from us (over their own link)
+        self.accept_votes = True  # likes / dislikes of the players, per track
+        self._vote_cur = self._vote_prev = ("", "", "", 0)  # track key, np as sent, name, prev: voted until
+        self._relay_my = {}  # relay: (track key, listener identity hex) -> vote passed on to the origin
+        self.accept_comments = True  # hearts to the station, comments on it and on the tracks
+        self._relay_hearts = {}  # relay: listener identity hex -> heart at the origin (0 / 1), as last known
+        self._allow_relay = False  # Radio Relays may put this station on air again
+        self.send_covers = True  # logo and track covers to the players, drawn here with an effect
+        self.logo_path = ""      # "" = the station name with the icon
+        self.logo_fx, self.cover_fx = "lkd", "original"
+        self.default_cover = ""  # picture for tracks without one, "" = the grey record
+        self.lyrics = None  # lyrics.Lyrics of the station, made when first wanted
+        self.lyrics_view = False  # the station GUI shows them: looked up even when not sent
         self.lock = threading.Lock()
         self.encoders = {}
         self._half = None  # first 60 ms of a Steady packet
@@ -2231,8 +2345,31 @@ class Radio:
         self.status_hits = []
         self.station.register_request_handler("status", response_generator=self._status_request,
                                               allow=RNS.Destination.ALLOW_ALL)
+        # lyrics of the track on air: asked by a player over its listening link, never sent around
+        self.dest.register_request_handler("lyrics", response_generator=self._lyrics_request,
+                                           allow=RNS.Destination.ALLOW_ALL)
+        # likes / dislikes of the track on air, over the listening link
+        self.dest.register_request_handler("vote", response_generator=self._vote_request,
+                                           allow=RNS.Destination.ALLOW_ALL)
+        # heart to the station, comments (written, and what changed after a time), over the listening link
+        for name, fn in (("heart", self._heart_request), ("comments", self._comments_request),
+                         ("comment", self._comment_request), ("page", self._page_request)):
+            self.dest.register_request_handler(name, response_generator=fn, allow=RNS.Destination.ALLOW_ALL)
+        # logo and covers: asked once per picture by a player over its listening link
+        self.dest.register_request_handler("cover", response_generator=self._cover_request,
+                                           allow=RNS.Destination.ALLOW_ALL)
+        # the big version of one of them, only for a player's zoom window
+        self.dest.register_request_handler("cover_hd", response_generator=self._cover_hd_request,
+                                           allow=RNS.Destination.ALLOW_ALL)
+        import covers
         from station_stats import Stats
+        from station_votes import Votes
+        self.covers = covers.Covers(self.storage, log=lambda m: RNS.log(m, RNS.LOG_WARNING))
         self.stats = Stats(self)
+        self.votes = Votes(self.storage, log=lambda m: RNS.log(m, RNS.LOG_WARNING))
+        from station_social import Hearts, Comments
+        self.hearts = Hearts(self.storage, log=lambda m: RNS.log(m, RNS.LOG_WARNING))
+        self.comments = Comments(self.storage, log=lambda m: RNS.log(m, RNS.LOG_WARNING))
         if lxmf_on:
             self.lxmf_on = True
         threading.Thread(target=self._prepare_stamps, daemon=True).start()
@@ -2275,6 +2412,20 @@ class Radio:
                 threading.Thread(target=self._stamp_one, args=(self.lx.dest,), daemon=True).start()
         elif self.lx:
             self.lx.set_enabled(bool(on))
+
+    @property
+    def allow_relay(self):
+        return self._allow_relay
+
+    @allow_relay.setter
+    def allow_relay(self, on):
+        self._allow_relay = bool(on)
+        if not on:  # relays already in go
+            with self.lock:
+                hit = [l for l in self.listeners.values() if getattr(l, "relay", False) and l.state == "listening"]
+            for l in hit:
+                RNS.log(f"Relay {l.label} cut off: relays not allowed now", RNS.LOG_NOTICE)
+                self._send_off(l, "norelay")
 
     def _send_off(self, lst, why):
         """BUSY + the reason: Sideband/rnphone hang up as busy, our clients show why and do not call back."""
@@ -2355,19 +2506,9 @@ class Radio:
         """A stamp made in a child process at low priority. In this process (one core on Windows and macOS)
         it holds the GIL and the send loop stalls: gaps for the listeners. Elsewhere RNS uses worker
         processes, so _await_stamp() makes it."""
-        if sys.platform not in ("win32", "darwin"):
-            return
-        from RNS.Stamps import load_destination_stamp, store_destination_stamp
-        material, value = d.stamp_material(), d.target_value
-        if load_destination_stamp(d.hash, material, value) is not None:
-            return
-        import subprocess
-        flags = 0x00004000 | 0x08000000 if sys.platform == "win32" else 0  # below normal priority, no console
-        nice = (lambda: os.nice(10)) if sys.platform != "win32" else None
-        out = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "client_lxmf.py"),
-                              "--stamp", material.hex(), str(value)], capture_output=True, text=True,
-                             creationflags=flags, preexec_fn=nice, timeout=6 * 3600).stdout.split()
-        store_destination_stamp(d.hash, bytes.fromhex(out[-2]), float(out[-1]))
+        import radio_client
+        if radio_client.STAMP_IN_CHILD:
+            radio_client.stamp_in_child(d.hash, d.stamp_material(), d.target_value)
 
     def _prepare_stamps(self):
         """Make the announce stamps (RNS 1.6.1+) before going on air: done once, then reused from disk."""
@@ -2548,11 +2689,27 @@ class Radio:
     @staticmethod
     def live_np(src):
         # clients see "Live streaming" plus the stream track title when there is one
+        if getattr(src, "relay", False):
+            return src.now_playing or "-"  # a relay: what the origin says, as it says it
         return "Live streaming" + (f" - {src.stream_title}" if src.stream_title else "")
 
     def track_text(self):
+        src = self.shown_source  # names and tags of files from anywhere: one clean line out (RRC, LXMF, page)
+        return _plain((src.now_playing or "-" if src.folder else self.live_np(src)) if src else "-", 200) or "-"
+
+    def track_info(self):
+        """Album / year / genre of the track on air from its tags ({} with hidden titles or none in the tags)."""
         src = self.shown_source
-        return (src.now_playing or "-" if src.folder else self.live_np(src)) if src else "-"
+        if self.hide_titles or not src:
+            return {}
+        if getattr(src, "relay", False):
+            om = src.r.heard_meta()
+            return {k: _plain(om[k], 64) for k in TAG_INFO_MAX if isinstance(om.get(k), str) and om[k]}
+        return dict(src.now_info) if src.folder else {}
+
+    def info_text(self, info=None):
+        """'Album (Year) - Genre', the parts present; '' for none."""
+        return radio_client.info_text(self.track_info() if info is None else info)
 
     def now_playing_text(self, public=True):
         """What is on air as listeners see it; public=False: the real track (station GUI, admin)."""
@@ -2565,7 +2722,7 @@ class Radio:
         with self.lock:
             n = sum(1 for l in self.listeners.values() if l.state == "listening")
         src = self.shown_source
-        np_ = (src.now_playing if src.folder else self.live_np(src)) if src else ""
+        np_ = _plain((src.now_playing if src.folder else self.live_np(src)) if src else "", 200)
         if self.hide_titles:
             np_ = self.show_name if src else ""
         elif np_ and self.show_name:
@@ -2582,7 +2739,482 @@ class Radio:
             m["sn"] = src.stream_name[:64]  # stream name only, never the URL or the device
         if prog:  # tp < 0 = the track starts in -tp seconds
             m["tp"], m["td"] = round(prog[0], 1), round(prog[1], 1)  # track position / length
+        m.update(self.track_info())  # al / yr / gn from the tags, when present
+        if self.send_lyrics and not self.hide_titles:
+            m["ly"] = 1  # a player with Lyrics on asks us first
+        vt = self.vote_track(src, np_)
+        if vt and self.accept_votes:
+            # likes, dislikes: also tells players they can vote; a relay shows the origin's counts
+            m["lk"] = self._origin_lk(src) if vt[0].startswith("o:") else list(self.votes.counts(vt[0]))
+            m["tk"] = f"{zlib.crc32(vt[0].encode('utf-8')):08x}"  # which track: relays keep their listeners' votes by it
+        if self.accept_comments:  # hearts and the newest comment change: also tells players they can write
+            if getattr(src, "relay", False):
+                om = src.r.heard_meta()
+                if isinstance(om.get("hc"), int):
+                    m["hc"], m["cn"] = om["hc"], src.r.cm_newest()
+            elif src:
+                m["hc"], m["cn"] = self.hearts.count(), self.comments.newest()
+        if self.send_covers:
+            lg, cv = self.cover_ids(src)
+            if lg:
+                m["lg"] = lg  # pictures by hash: a player asks for each one once
+            if cv:
+                m["cv"] = cv
         return m
+
+    # logo and covers
+    def cover_ids(self, src=None):
+        """(logo hash, track cover hash) to show now; None for one still being made or not shown."""
+        src = src if src is not None else self.shown_source
+        if getattr(src, "relay", False):
+            om = src.r.heard_meta()  # a relay shows the origin's pictures, fetched from it
+            return src.r.picture_id(om.get("lg")), (None if self.hide_titles else src.r.picture_id(om.get("cv")))
+        lg = self.covers.logo(self.logo_path, self.logo_fx, self.name)
+        cv = None
+        if src and self.on_air and src.folder:
+            cv = self.covers.cover(getattr(src, "now_path", None), self.cover_fx, self.default_cover, self.hide_titles)
+        return lg, cv
+
+    def picture(self, h):
+        """A picture by hash: made here, or (relay) fetched from the origin."""
+        d = self.covers.get(h)
+        if d is None and getattr(self.shown_source, "relay", False):
+            d = self.shown_source.r.picture(h)
+        return d
+
+    def picture_hd(self, h):
+        """The big version of a picture, by the small one's hash; None while it is made (or fetched by a relay)."""
+        if getattr(self.shown_source, "relay", False) and self.covers.get(h) is None:
+            return self.shown_source.r.picture_hd(h)
+        return self.covers.hd(h)
+
+    def _cover_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not self.send_covers or not isinstance(data, str):
+            return None
+        now = time.time()
+        lst.cover_hits = [t for t in getattr(lst, "cover_hits", []) if now - t < 60]
+        if len(lst.cover_hits) >= COVERS_MAX_PER_MIN:
+            return None
+        lst.cover_hits.append(now)
+        return self.picture(data[:16])
+
+    def _cover_hd_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not self.send_covers or not isinstance(data, str):
+            return None
+        now = time.time()
+        lst.hd_hits = [t for t in getattr(lst, "hd_hits", []) if now - t < 60]
+        if len(lst.hd_hits) >= COVERS_HD_MAX_PER_MIN:
+            return {"wait": 1}
+        lst.hd_hits.append(now)
+        # not ready yet: an answer all the same (None sends nothing and the player would wait for its timeout)
+        return self.picture_hd(data[:16]) or {"wait": 1}
+
+    # likes / dislikes
+    def vote_track(self, src=None, np_=None):
+        """(key, np as the players get it, track name) of what is on air, None when there is nothing to vote."""
+        src = src if src is not None else self.shown_source
+        if not src or not self.on_air:
+            return None
+        if np_ is None:
+            np_ = src.now_playing if src.folder else self.live_np(src)
+            np_ = f"{self.show_name} | {np_}" if np_ and self.show_name else np_
+            if self.hide_titles:
+                np_ = self.show_name
+        np_ = (np_ or "")[:112]
+        if getattr(src, "relay", False):  # votes go to the origin, on the track it says is on air
+            om = src.r.heard_meta()
+            lk, tk = om.get("lk"), str(om.get("tk") or "")[:16]
+            if not (isinstance(lk, list) and len(lk) == 2 and tk):
+                return None
+            key, name = "o:" + tk, str(om.get("np") or "")[:112]
+        elif src.folder:
+            path, name = getattr(src, "now_path", None), src.now_playing or ""
+            key = self.votes.track_key(path=path) if path else ""
+        else:
+            import lyrics as L
+            name = src.stream_title or ""
+            key = self.votes.track_key(text=name) if L.good_live_title(name, src.stream_name, self.show_name, self.name) else ""
+        if not key:
+            return None
+        if key != self._vote_cur[0]:  # the track that just ended can still be voted a little while
+            self._vote_prev = self._vote_cur[:3] + (time.time() + VOTE_GRACE_S,)
+            self._vote_cur = (key, np_, name, 0)
+            keep = (key, self._vote_prev[0])
+            self._relay_my = {k: v for k, v in self._relay_my.items() if k[0] in keep}
+        return key, np_, name
+
+    @staticmethod
+    def _origin_lk(src):
+        lk = src.r.heard_meta().get("lk")
+        return [int(lk[0]), int(lk[1])] if isinstance(lk, list) and len(lk) == 2 else [0, 0]
+
+    def _vote_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """data {"t": the track the player shows, "v": 1 | -1 | 0} -> {"lk": [likes, dislikes], "my": vote}."""
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not isinstance(data, dict) or data.get("v") not in (1, -1, 0):
+            return None
+        if not self.accept_votes:
+            return {"err": "votes off"}
+        ident = lst.identity or remote_identity
+        if ident is None:
+            return {"err": "identify"}
+        now = time.time()
+        by = data.get("by")  # a relay passes on the vote of one of its listeners: their identity hash
+        relayed = getattr(lst, "relay", False) and isinstance(by, str) and len(by) == 32
+        if relayed and not _hex32(by):  # int(x, 16) also takes "0x", "_" and spaces
+            return {"err": "bad voter"}
+        lst.vote_hits = [t for t in getattr(lst, "vote_hits", []) if now - t < 60]
+        if len(lst.vote_hits) >= (RELAY_VOTES_MAX_PER_MIN if relayed else VOTES_MAX_PER_MIN):
+            return {"err": "too many votes, wait a minute"}
+        if relayed:  # and each of its listeners as if they voted here
+            hits = getattr(lst, "by_hits", {})
+            lst.by_hits = hits = {k: [t for t in ts if now - t < 60] for k, ts in hits.items() if any(now - t < 60 for t in ts)}
+            if len(hits.get(by, ())) >= VOTES_MAX_PER_MIN:
+                return {"err": "too many votes, wait a minute"}
+            hits.setdefault(by, []).append(now)
+        lst.vote_hits.append(now)
+        by_hex = by.lower() if relayed else ident.hash.hex()
+        who_name = _plain(data.get("nm") or "", 32) if relayed else lst.user
+        label = f"{who_name or '(no name)'} via relay {lst.user or lst.name}" if relayed else (lst.user or lst.name)
+        cur = self.vote_track()
+        t = str(data.get("t") or "")[:112]
+        if cur and (t == cur[1] or self.hide_titles):  # hidden titles: players can't tell the tracks apart
+            key, name = cur[0], cur[2]
+        elif self._vote_prev[0] and t == self._vote_prev[1] and now < self._vote_prev[3]:
+            key, name = self._vote_prev[0], self._vote_prev[2]
+        else:
+            return {"err": "not on air"}
+        v = int(data["v"])
+        if key.startswith("o:"):
+            return self._relay_vote(key, name, by_hex, who_name, label, v)
+        up, down, _ = self.votes.vote(key, name, self.stats.key_hex(by_hex), who_name, v)
+        RNS.log(f"Vote: {label} {('likes' if v > 0 else 'dislikes') if v else 'takes back the vote on'} "
+                f"{name} ({up} up, {down} down)", RNS.LOG_NOTICE)
+        return {"lk": [up, down], "my": v}
+
+    def _relay_vote(self, key, name, by_hex, who_name, label, v):
+        """A relay: the vote goes to the origin in the background, the player gets the counts as they will be."""
+        src = self.shown_source
+        if not getattr(src, "relay", False):
+            return {"err": "not on air"}
+        prev = self._relay_my.get((key, by_hex), 0)
+        lk = self._origin_lk(src)
+        for x, d in ((prev, -1), (v, 1)):
+            if x:
+                i = 0 if x > 0 else 1
+                lk[i] = max(0, lk[i] + d)
+        if v:
+            self._relay_my[(key, by_hex)] = v
+        else:
+            self._relay_my.pop((key, by_hex), None)
+
+        def send():
+            r = src.r.client.vote(name, v, by=by_hex, nm=who_name)
+            if "lk" in r:
+                RNS.log(f"Vote: {label} {('likes' if v > 0 else 'dislikes') if v else 'takes back the vote on'} "
+                        f"{name}, passed on to the origin ({r['lk'][0]} up, {r['lk'][1]} down)", RNS.LOG_NOTICE)
+                return
+            if self._relay_my.get((key, by_hex), 0) == v:
+                if prev:
+                    self._relay_my[(key, by_hex)] = prev
+                else:
+                    self._relay_my.pop((key, by_hex), None)
+            RNS.log(f"Vote of {label} not taken by the origin: {r.get('err')}", RNS.LOG_NOTICE)
+        threading.Thread(target=send, daemon=True).start()
+        return {"lk": lk, "my": v}
+
+    def my_vote(self, lst):
+        """This listener's vote on the track on air, 0 = none."""
+        key = self._vote_cur[0]
+        if not key or not lst.identity:
+            return 0
+        if key.startswith("o:"):
+            return self._relay_my.get((key, lst.identity.hash.hex()), 0)
+        return self.votes.mine(key, self.stats._key(lst.identity))
+
+    # hearts and comments
+    def _who(self, lst, data, remote_identity):
+        """(identity hex, name, label, relayed) of who asks, or an error reply: a relay asks for one of its listeners."""
+        ident = lst.identity or remote_identity
+        if ident is None:
+            return {"err": "identify"}
+        by = data.get("by")
+        relayed = getattr(lst, "relay", False) and isinstance(by, str) and len(by) == 32
+        if relayed and not _hex32(by):
+            return {"err": "bad listener"}
+        by_hex = by.lower() if relayed else ident.hash.hex()
+        who_name = _plain(data.get("nm") or "", 32) if relayed else (lst.user or "")
+        label = f"{who_name or '(no name)'} via relay {lst.user or lst.name}" if relayed else (lst.user or lst.name)
+        return by_hex, who_name, label, relayed
+
+    @staticmethod
+    def _over(lst, what, limit, by=None, relay_limit=None):
+        """True when this listener (and, through a relay, its listener by) asked what too often this minute."""
+        now = time.time()
+        hits = getattr(lst, "hits", None)
+        if hits is None:
+            hits = lst.hits = {}
+        for k in [k for k, ts in hits.items() if not any(now - t < 60 for t in ts)]:
+            hits.pop(k)
+        keys = [(what, None)] + ([(what, by)] if by else [])
+        lims = [relay_limit if by and relay_limit else limit] + ([limit] if by else [])
+        for k, lim in zip(keys, lims):
+            hits[k] = [t for t in hits.get(k, []) if now - t < 60]
+            if len(hits[k]) >= lim:
+                return True
+        for k in keys:
+            hits[k].append(now)
+        return False
+
+    def _rh(self, src):
+        """A relay's hearts of its listeners, as last known: forgotten when the origin changes."""
+        if getattr(self, "_rh_for", None) != src.r.call_id:
+            self._relay_hearts, self._rh_for = {}, src.r.call_id
+        return self._relay_hearts
+
+    def my_heart(self, lst):
+        if not lst.identity:
+            return 0
+        if getattr(self.shown_source, "relay", False):
+            self._rh(self.shown_source)
+            h = lst.identity.hash.hex()
+            if h not in self._relay_hearts:
+                self._relay_hearts[h] = None  # not known yet: asked to the origin
+                threading.Thread(target=self._relay_heart_ask, args=(lst, h), daemon=True).start()
+            return self._relay_hearts[h] or 0
+        return self.hearts.mine(self.stats._key(lst.identity))
+
+    def _relay_heart_ask(self, lst, by_hex):
+        """A relay: whether this listener gave the origin a heart, then their meta again."""
+        src = self.shown_source
+        if not getattr(src, "relay", False):
+            return
+        r = src.r.client.heart(None, by=by_hex, nm=lst.user or "")
+        if "mh" in r:
+            self._relay_hearts[by_hex] = int(r["mh"])
+            if r["mh"] and lst.state == "listening":
+                self._send_meta([lst], self.meta())
+
+    def _heart_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """data {"v": 1 on | 0 off | None how it is} -> {"hc": hearts, "mh": this listener's}."""
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not isinstance(data, dict) or data.get("v") not in (1, 0, None):
+            return None
+        if not self.accept_comments:
+            return {"err": "hearts off"}
+        who = self._who(lst, data, remote_identity)
+        if isinstance(who, dict):
+            return who
+        by_hex, who_name, label, relayed = who
+        v = data["v"]
+        if v is not None and self._over(lst, "heart", HEARTS_MAX_PER_MIN, by_hex if relayed else None, RELAY_HEARTS_MAX_PER_MIN):
+            return {"err": "too many, wait a minute"}
+        if getattr(self.shown_source, "relay", False):
+            return self._relay_heart(lst, by_hex, who_name, label, v)
+        key = self.stats.key_hex(by_hex)
+        if v is None:
+            return {"hc": self.hearts.count(), "mh": self.hearts.mine(key)}
+        total, mine = self.hearts.set(key, who_name, v)
+        RNS.log(f"Heart: {label} {'gives the station a heart' if v else 'takes the heart back'} ({total})", RNS.LOG_NOTICE)
+        return {"hc": total, "mh": mine}
+
+    def _relay_heart(self, lst, by_hex, who_name, label, v):
+        """A relay: passed on to the origin in the background; the real count follows in the listener's meta."""
+        src = self.shown_source
+        hc = src.r.heard_meta().get("hc")
+        if not isinstance(hc, int):
+            return {"err": "the origin takes no hearts"}
+        prev = self._rh(src).get(by_hex)
+        if v is None:
+            return {"hc": hc, "mh": prev or 0}
+        self._relay_hearts[by_hex] = v
+
+        def send():
+            r = src.r.client.heart(v, by=by_hex, nm=who_name)
+            if "hc" in r:
+                self._relay_hearts[by_hex] = int(r.get("mh") or 0)
+                RNS.log(f"Heart: {label} {'gives a heart' if v else 'takes the heart back'}, passed on to the origin "
+                        f"({r['hc']})", RNS.LOG_NOTICE)
+            else:
+                if self._relay_hearts.get(by_hex) == v:
+                    self._relay_hearts[by_hex] = prev
+                RNS.log(f"Heart of {label} not taken by the origin: {r.get('err')}", RNS.LOG_NOTICE)
+            if lst.state == "listening":  # the origin's count, also when the guess was wrong
+                m = self.meta()
+                if "hc" in r:
+                    m["hc"] = int(r["hc"])
+                self._send_meta([lst], m)
+        threading.Thread(target=send, daemon=True).start()
+        # a guess only when this listener's heart is known: otherwise the count as it is
+        return {"hc": hc if prev is None else max(0, hc + (v - prev)), "mh": v}
+
+    def _comments_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """data {"since": change time} -> {"c": [records], "more": bool, "cn": newest}; since 0 = the latest."""
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not isinstance(data, dict):
+            return None
+        if not self.accept_comments:
+            return {"off": 1}
+        since = data.get("since") or 0
+        if not isinstance(since, (int, float)):
+            return None
+        lim = COMMENT_READS_MAX_PER_MIN * (4 if getattr(lst, "relay", False) else 1)
+        if self._over(lst, "read", lim):
+            return {"err": "too many, wait a minute"}
+        src = self.shown_source
+        if getattr(src, "relay", False):
+            return src.r.cm_since(float(since))
+        rows, more = self.comments.since(float(since))
+        return {"c": rows, "more": more, "cn": self.comments.newest()}
+
+    def _page_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """The station's NomadNet page for a player's tab -> {"mu": page} | {"off": 1} | {"wait": 1} (relay).
+        With {"o": offset}: the page in pieces, {"mu": piece, "n": next offset, "t": total bytes}, each one
+        packet, for players without bz2 (a big answer goes as a compressed resource)."""
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening":
+            return None
+        chunk = isinstance(data, dict) and "o" in data
+        off = data.get("o") if chunk else 0
+        if chunk and (not isinstance(off, int) or isinstance(off, bool) or off < 0):
+            return {"err": "bad offset"}
+        if off:  # next piece: from the page rendered for the first one
+            cached = getattr(lst, "page_cache", None)
+            if not cached or time.time() - cached[0] > PAGE_CHUNK_KEEP_S:
+                return {"err": "page expired, ask again"}
+            return self._page_piece(cached[1], off)
+        if self._over(lst, "page", PAGE_READS_MAX_PER_MIN * (4 if getattr(lst, "relay", False) else 1)):
+            return {"err": "too many, wait a minute"}
+        src = self.shown_source
+        if getattr(src, "relay", False):
+            r = src.r.page()
+            if not chunk or not isinstance(r, dict) or not isinstance(r.get("mu"), str):
+                return r
+            text = r["mu"]
+        else:
+            pg = self.page
+            if pg is None or not (pg.s.get("page_node") or pg.s.get("page_file_on")):
+                return {"off": 1}
+            import station_page
+            try:
+                text = station_page.render(self, pg.s)
+            except Exception as e:
+                RNS.log(f"NomadNet page failed: {e}", RNS.LOG_ERROR)
+                return {"off": 1}
+            pg.visits.hit(link_id)
+        if not chunk:
+            return {"mu": text[:PAGE_MAX]}
+        lst.page_cache = (time.time(), text[:PAGE_MAX].encode("utf-8"))
+        return self._page_piece(lst.page_cache[1], 0)
+
+    @staticmethod
+    def _page_piece(b, off):
+        if off >= len(b):
+            return {"mu": "", "n": len(b), "t": len(b)}
+        end = min(len(b), off + PAGE_CHUNK)
+        while end < len(b) and end > off + 1 and (b[end] & 0xC0) == 0x80:
+            end -= 1  # never cut a character
+        return {"mu": b[off:end].decode("utf-8", "replace"), "n": end, "t": len(b)}
+
+    def _comment_track(self, t):
+        """(track key, as the players saw it, the origin's name for it) of the track t a player shows, or None."""
+        cur = self.vote_track()
+        if cur and (t == cur[1] or self.hide_titles):
+            return cur
+        prev = self._vote_prev
+        if prev[0] and t == prev[1] and time.time() < prev[3]:
+            return prev[:3]
+        return None
+
+    def _comment_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """data {"tx": text, "t": the track the player shows, "" = on the station} -> {"ok": 1, "c": record}."""
+        import station_social as S
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not isinstance(data, dict):
+            return None
+        if not self.accept_comments:
+            return {"err": "comments off"}
+        who = self._who(lst, data, remote_identity)
+        if isinstance(who, dict):
+            return who
+        by_hex, who_name, label, relayed = who
+        text = S.clean_text(data.get("tx"))
+        if not text:
+            return {"err": "empty comment"}
+        if self._over(lst, "comment", COMMENTS_MAX_PER_MIN, by_hex if relayed else None, RELAY_COMMENTS_MAX_PER_MIN):
+            return {"err": "too many comments, wait a minute"}
+        t = str(data.get("t") or "")[:112]
+        key = shown = origin_t = ""
+        if t:
+            tr = self._comment_track(t)
+            if not tr:
+                return {"err": "that track is not on air any more"}
+            key, shown, origin_t = tr
+        src = self.shown_source
+        if getattr(src, "relay", False):
+            if not isinstance(src.r.heard_meta().get("hc"), int):
+                return {"err": "the origin takes no comments"}
+
+            def send():
+                r = src.r.client.comment(text, origin_t if t else "", by=by_hex, nm=who_name)
+                if r.get("ok"):
+                    RNS.log(f"Comment of {label} passed on to the origin", RNS.LOG_NOTICE)
+                    src.r.cm_poke()
+                else:
+                    RNS.log(f"Comment of {label} not taken by the origin: {r.get('err')}", RNS.LOG_NOTICE)
+            threading.Thread(target=send, daemon=True).start()
+            return {"ok": 1, "relay": 1}
+        rec = self.comments.add(self.stats.key_hex(by_hex), who_name, text, key, shown)
+        RNS.log(f"Comment #{rec['i']} of {label} on {('the track ' + shown) if key else 'the station'}: "
+                f"{text[:80]}", RNS.LOG_NOTICE)
+        return {"ok": 1, "c": rec}
+
+    # lyrics
+    def lyrics_engine(self):
+        if self.lyrics is None:
+            import lyrics as L
+            self.lyrics = L.Lyrics(self.storage, __version__, log=lambda t: RNS.log(t, RNS.LOG_NOTICE))
+        return self.lyrics
+
+    def lyrics_now(self):
+        """State of the lyrics of the track on air (looked up when new), None when there is nothing to look up."""
+        import lyrics as L
+        src = self.shown_source
+        remote = time.time() - getattr(self, "lyrics_remote", 0) < 15  # a remote window shows them
+        if not src or not self.on_air or not (self.send_lyrics or self.lyrics_view or remote):
+            return None
+        if src.folder:
+            text, path = src.now_playing or "", getattr(src, "now_path", None)
+        else:
+            text, path = src.stream_title or "", None
+            if not L.good_live_title(text, src.stream_name, self.show_name, self.name):
+                return None
+        prog = src.track_progress(clamp=False) if hasattr(src, "track_progress") else None
+        return self.lyrics_engine().state(text, "", prog[1] if prog else None, path)
+
+    def _lyrics_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        import lyrics as L
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not self.send_lyrics or self.hide_titles or not isinstance(data, str):
+            return None
+        now = time.time()
+        lst.lyr_hits = [t for t in getattr(lst, "lyr_hits", []) if now - t < 60]
+        if len(lst.lyr_hits) >= LYRICS_MAX_PER_MIN:
+            return None
+        lst.lyr_hits.append(now)
+        self.stats.inc("lyrics_requests")
+        eng = self.lyrics_engine()
+        k = eng.key(L.track_text(data[:200]))
+        with eng._lock:
+            st = eng.states.get(k)
+        if st is None:
+            cur = self.lyrics_now()  # the track just started: looked up now
+            st = cur if cur and eng.key(cur.get("text", "")) == k else None
+            if st is None:
+                return {"st": "missing"}  # never on air here
+        return L.reply_of(st)
 
     def is_full(self, but=None):
         """All listener slots taken (ringing callers count too, so two at once cannot both get in)."""
@@ -2612,7 +3244,16 @@ class Radio:
     def _send_meta(self, lsts, meta):
         for lst in lsts:
             # q/ms: what this listener gets (Opus profile, packet length)
-            data = mp.packb({FIELD_META: dict(meta, q=Opus.profile_name(lst.profile), ms=lst.packet_ms())})
+            extra = {"my": self.my_vote(lst)} if "lk" in meta else {}  # this listener's own vote
+            if "hc" in meta:
+                extra["mh"] = self.my_heart(lst)
+            m = dict(meta, q=Opus.profile_name(lst.profile), ms=lst.packet_ms(), **extra)
+            data = mp.packb({FIELD_META: m})
+            for k in ("gn", "al", "yr"):  # one packet: the tag extras go first when it is too big
+                if len(data) <= RNS.Link.MDU:
+                    break
+                if m.pop(k, None) is not None:
+                    data = mp.packb({FIELD_META: m})
             link = lst.link
             try:
                 if link.status == RNS.Link.ACTIVE:
@@ -2632,6 +3273,10 @@ class Radio:
                            if l.identity and not l.user and time.time() - l.name_tried >= NAME_RETRY]
             for l in unnamed:
                 l.lookup_user()
+            try:
+                self.lyrics_now()  # looked up as the track starts, ready when the players ask
+            except Exception as e:
+                RNS.log(f"Lyrics: {e}", RNS.LOG_WARNING)
             m = self.meta()
             key = {k: v for k, v in m.items() if k != "tp"}  # the position alone is no change
             if key != last or time.time() - last_t >= META_REFRESH:
@@ -2726,12 +3371,19 @@ class Radio:
                 RNS.log(f"Listener {lst.name} is a radio-lxst client: {PACKET_MS} ms packets", RNS.LOG_VERBOSE)
                 if lst.state == "listening":
                     self._send_meta([lst], self.meta())
-        if isinstance(info, dict) and "ms" in info and (info["ms"] == STEADY_MS) != lst.steady:
-            lst.steady = info["ms"] == STEADY_MS
-            RNS.log(f"Listener {lst.label} asks for {'Steady (120 ms)' if lst.steady else 'the station quality'}",
-                    RNS.LOG_NOTICE)
+        if isinstance(info, dict) and "ms" in info and                 (info["ms"] == STEADY_MS, info["ms"] == LORA_MS) != (lst.steady, lst.lora):
+            lst.steady, lst.lora = info["ms"] == STEADY_MS, info["ms"] == LORA_MS
+            what = "Steady (120 ms)" if lst.steady else "LoRa (360 ms packets)" if lst.lora else "the station quality"
+            RNS.log(f"Listener {lst.label} asks for {what}", RNS.LOG_NOTICE)
             if lst.state == "listening":
                 self._send_meta([lst], self.meta())
+        if isinstance(info, dict) and info.get("relay") and not getattr(lst, "relay", False):
+            lst.relay = True
+            if not self._allow_relay:
+                RNS.log(f"Relay {lst.label} refused: this station does not allow relays", RNS.LOG_NOTICE)
+                self._send_off(lst, "norelay")
+                return
+            RNS.log(f"Listener {lst.label} is a Radio Relay", RNS.LOG_NOTICE)
         if isinstance(info, dict) and info.get("a"):
             lst.app = "".join(c for c in f"{info['a']} {info.get('v', '')}" if c.isprintable()).strip()[:24]
         if isinstance(info, dict) and info.get("n"):
@@ -2760,13 +3412,13 @@ class Radio:
     @staticmethod
     def profile_label(lst):
         cp = CALLER_PROFILE_NAMES.get(lst.caller_profile, "default")
-        return f"{cp} -> Opus {Opus.profile_name(lst.profile)}" + ("" if lst.client else ", phone")
+        return f"{cp} -> Opus {Opus.profile_name(lst.profile)}" + ("" if lst.client else ", phone") +             (", LoRa packets" if lst.client and lst.lora else "")
 
     def _encoder(self, profile, ms):
         # one encoder per profile and packet length: each Opus stream stays continuous
         enc = self.encoders.get((profile, ms))
         if enc is None:
-            enc = RadioOpus(profile=profile)
+            enc = (LoraOpus if ms == LORA_MS else RadioOpus)(profile=profile)
             enc.source = _Src()
             self.encoders[(profile, ms)] = enc
         return enc
@@ -2843,7 +3495,13 @@ class Radio:
                     try:
                         enc = self._encoder(lst.profile, ms)
                         opus[key] = CODEC_OPUS + bytes(enc.encode(pair if ms > FRAME_MS else frame))
-                        enc.seq = (getattr(enc, "seq", -1) + 1) & 0xFF
+                        if ms == LORA_MS:  # LoRa: kept until LORA_FRAMES are there, then one packet
+                            enc.held = getattr(enc, "held", []) + [opus[key]]
+                            opus[key] = None
+                            if len(enc.held) >= LORA_FRAMES:
+                                opus[key], enc.held = enc.held, []
+                        if opus[key]:
+                            enc.seq = (getattr(enc, "seq", -1) + 1) & 0xFF
                     except Exception as e:
                         RNS.log(f"Encode error: {e}", RNS.LOG_ERROR)
                         opus[key] = None
@@ -3172,6 +3830,8 @@ def load_settings_file(path):
         src["input"] = s["input_device"]
     elif mode == "url" and s.get("url"):
         src["url"] = s["url"]
+    elif mode == "relay" and s.get("relay_id"):
+        src["relay"] = s["relay_id"]
     return d, src, s.get("announce_on_start", True)
 
 
@@ -3183,7 +3843,10 @@ def main():
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--url", help="existing stream (http/https, Icecast, Shoutcast...)")
     g.add_argument("--folder", help="folder of audio files, played in a loop")
+    ap.add_argument("--exclude", action="append", default=[], metavar="SUBFOLDER",
+                    help="with --folder: leave this subfolder out (repeat for more; kept, --ctl include takes it back)")
     g.add_argument("--input", metavar="DEVICE", help="live sound card input: mic, line in, VB-Cable, 'Loopback: ...' (name or part of it)")
+    g.add_argument("--relay", metavar="CALLID", help="relay of another radio-lxst station (radio_relay.py)")
     g.add_argument("--list-inputs", action="store_true", help="list the input devices and exit")
     ap.add_argument("--shuffle", action="store_true", help="shuffle the folder playlist")
     ap.add_argument("--fade", type=float, default=0, metavar="SEC", help="folder: fade in/out of each track, 0 = off")
@@ -3260,8 +3923,10 @@ def main():
     if a.list_inputs:
         print("\n".join(list_inputs()) or "no input devices found")
         return
-    if not (a.url or a.folder or a.input):  # source from the settings file only if none given here
-        a.url, a.folder, a.input = src.get("url"), src.get("folder"), src.get("input")
+    if not (a.url or a.folder or a.input or a.relay):  # source from the settings file only if none given here
+        a.url, a.folder, a.input, a.relay = src.get("url"), src.get("folder"), src.get("input"), src.get("relay")
+    if a.exclude and not a.folder:
+        ap.error("--exclude goes with --folder")
     if a.frame_ms not in (60, 120):
         ap.error(f"frame_ms must be 60 or 120, not {a.frame_ms}")
     set_frame_ms(a.frame_ms)
@@ -3318,7 +3983,7 @@ def main():
         where = ctl.start()
     except OSError as e:
         ctl, where = None, f"off ({e})"
-    has_src = given_src = a.url or a.folder or a.input
+    has_src = given_src = a.url or a.folder or a.input or a.relay
     back = restart_load(radio)
     if back:
         RNS.log("Restarted" + (" with the new identity" if back.get("new_identity") else "") + ": " +
@@ -3328,6 +3993,12 @@ def main():
         if back.get("track"):
             st.resume = (back["track"], float(back.get("pos") or 0))
         has_src = has_src and back.get("on_air")
+    if a.exclude:  # the playlist of the folder set (s["folder"] is a.folder)
+        for e in a.exclude:
+            try:
+                print("  " + st.c_exclude([e]))
+            except station_ctl.CtlError as err:
+                print(f"  --exclude {e}: {err}")
     if has_src:
         try:
             st.go_on_air()
@@ -3337,12 +4008,13 @@ def main():
     print(f"\n  {s['name']}  " + (("on air" if radio.on_air else "preparing stamps, on air when ready")
                                  if has_src else "off air: was off air before the restart" if given_src
                                  else "off air: no source set"))
-    print(f"  Call this identity from Sideband / rnphone:  {radio.identity_hash}")
+    print(f"  Call ID (radio-lxst player PC/Android, Sideband, Columba, rnphone):  {radio.identity_hash}")
     print(f"  LXST destination: {radio.dest.hash.hex()}   LXMF: "
           + (radio.lxmf_hash if radio.lxmf_on else "off"))
-    print(f"  Source: {a.url or a.folder or a.input or '-'}")
+    print(f"  Source: {a.url or a.folder or a.input or ('relay of ' + a.relay if a.relay else '-')}")
     print(f"  Control: {where}")
-    print(f"  Commands from another terminal: python radio_lxst.py"
+    import launch
+    print(f"  Commands from another terminal: {'radio-lxst server' if launch.COMPILED else 'python radio_lxst.py'}"
           + (f" --settings {pre.settings}" if pre.settings else f" --identity {a.identity}") + " --ctl\n")
     def _term(*_):
         raise KeyboardInterrupt
@@ -3354,6 +4026,8 @@ def main():
     except KeyboardInterrupt:
         pass
     radio.stats.save()
+    for kept in (radio.votes, radio.hearts, radio.comments):
+        kept.save()
     if radio.monitor:
         radio.monitor.stop()
     if radio.on_air and not restarting:
@@ -3368,7 +4042,8 @@ def main():
         p.kill()  # stamp workers still hashing: they ignore SIGTERM (RNS handler inherited by the fork)
     if restarting:
         sys.stdout.flush()
-        argv = [sys.executable] + sys.argv
+        import launch
+        argv = launch.again()
         if os.name == "nt":  # no real exec on Windows: a new process that waits for the lock
             import subprocess
             subprocess.Popen(argv, env=dict(os.environ, RADIO_LXST_RESTART="1"))
@@ -3412,6 +4087,10 @@ def settings_from_args(a, raw, settings_file, announce_on_start):
         s.update(mode="folder", folder=os.path.abspath(a.folder))
     elif a.url:
         s.update(mode="url", url=a.url)
+    elif a.relay:
+        if s.get("relay_id") != a.relay.lower():
+            s["relay_origin_name"] = ""
+        s.update(mode="relay", relay_id=a.relay.lower())
     return s
 
 

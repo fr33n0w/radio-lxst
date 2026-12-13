@@ -11,6 +11,8 @@ import subprocess
 
 import numpy as np
 
+NO_CONSOLE = 0x00000008 if sys.platform == "win32" else 0  # DETACHED_PROCESS: no conhost per child
+
 SR = 11025
 N_FFT = 1024
 HOP = 128
@@ -26,7 +28,7 @@ def _decode(path, start, dur):
         cmd += ["-ss", f"{start:.2f}"]
     cmd += ["-i", path, "-vn", "-t", f"{dur:.2f}", "-ac", "1", "-ar", str(SR), "-f", "f32le", "pipe:1"]
     out = subprocess.run(cmd, capture_output=True, timeout=300,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                         creationflags=NO_CONSOLE).stdout
     return np.frombuffer(out[:len(out) // 4 * 4], np.float32)
 
 
@@ -212,12 +214,19 @@ def beat_phase(x, sr, bpm):
     return (i % nb + 0.5) / nb * p, float(max(0.0, 1 - np.median(fold) / peak))
 
 
+def low_priority():
+    """subprocess keywords for a child at low priority: the station keeps the CPU."""
+    if sys.platform == "win32":
+        return {"creationflags": 0x00004000 | NO_CONSOLE}  # below normal
+    return {"preexec_fn": lambda: os.nice(10)}
+
+
 def probe(path):
     """Length in s with ffprobe, 0.0 if unknown."""
     try:
         out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
                               "default=nw=1:nk=1", path], capture_output=True, text=True, timeout=30,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+                             **low_priority()).stdout
         return float(out.strip())
     except Exception:
         return 0.0
@@ -225,7 +234,7 @@ def probe(path):
 
 def loudness(path):
     """Integrated loudness in LUFS (EBU R128, ffmpeg ebur128) of the whole file, None if unknown."""
-    kw = {"creationflags": 0x00004000 | getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
+    kw = low_priority()
     try:
         err = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-threads", "1", "-i", path, "-vn",
                               "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
@@ -293,16 +302,9 @@ def analyse(path, duration=None):
 
 def analyse_child(path):
     """analyse() in a child process at low priority: the station threads keep the GIL and the CPU."""
-    if getattr(sys, "frozen", False) or "__compiled__" in globals():
-        cmd = [sys.executable, "--bpm-json", path]
-    else:
-        cmd = [sys.executable, os.path.abspath(__file__), "--json", path]
-    kw = {}
-    if sys.platform == "win32":
-        kw["creationflags"] = 0x00004000 | getattr(subprocess, "CREATE_NO_WINDOW", 0)  # below normal
-    else:
-        kw["preexec_fn"] = lambda: os.nice(10)
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=600, **kw).stdout.strip()
+    import launch
+    cmd = launch.cmd("bpm-json", path)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=600, **low_priority()).stdout.strip()
     return json.loads(out.splitlines()[-1]) if out else None
 
 
@@ -317,6 +319,7 @@ class BpmCache:
         self.lock = threading.Lock()
         self.data = self._load()
         self.queue = []
+        self.queued = set()  # the same paths as queue: in queue is too slow with thousands of tracks
         self.busy = None  # path being analysed now
         self.dur_only = set()  # queued only for the length or the loudness
         self.version = 0
@@ -361,27 +364,34 @@ class BpmCache:
 
     def want(self, paths, force=False):
         """Queue tracks for analysis (missing ones only, unless force)."""
+        paths = list(paths)
+        with self.lock:
+            todo = [p for p in paths if p not in self.queued and p != self.busy]
+        stamps = {p: self._stamp(p) for p in todo}  # outside the lock: thousands of stat calls on a big list
         with self.lock:
             for p in paths:
                 if force:
                     self.dur_only.discard(p)
-                if p in self.queue or p == self.busy:
+                if p in self.queued or p == self.busy or p not in stamps:
                     continue
                 r = self.data.get(p) or {}
-                if force or not r.get("f") == self._stamp(p) or (r.get("bpm") and r.get("kick") != KICK_VERSION):
+                if force or not r.get("f") == stamps[p] or (r.get("bpm") and r.get("kick") != KICK_VERSION):
                     self.queue.append(p)
+                    self.queued.add(p)
                 elif "dur" not in r or "lufs" not in r:  # cached before these were kept: only them
                     self.dur_only.add(p)
                     self.queue.append(p)
+                    self.queued.add(p)
             if force:  # asked by hand: before the automatic ones
-                fr = [p for p in self.queue if p in set(paths)]
-                self.queue = fr + [p for p in self.queue if p not in set(fr)]
+                asked = set(paths)
+                fr = [p for p in self.queue if p in asked]
+                self.queue = fr + [p for p in self.queue if p not in asked]
                 self.version += 1
         self._wake.set()
 
     def waiting(self, path):
         with self.lock:
-            return path == self.busy or path in self.queue
+            return path == self.busy or path in self.queued
 
     def done_since(self, version):
         """Paths analysed after that version, None if too many to tell (redraw all)."""
@@ -402,6 +412,7 @@ class BpmCache:
                     self._wake.clear()
                     continue
                 p = self.busy = self.queue.pop(0)
+                self.queued.discard(p)
                 quick = p in self.dur_only
                 self.dur_only.discard(p)
                 old = dict(self.data.get(p) or {})

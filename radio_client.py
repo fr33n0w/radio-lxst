@@ -23,7 +23,85 @@ except Exception:
 
 from LXST.Codecs import Opus
 
-__version__ = "0.9"
+__version__ = "1.0"
+
+
+def official_version(v):
+    """radio-lxst versions are plain numbers (0.9, 1.0); empty = older station or a phone app. Anything else
+    (0.9.0-rs) is an unofficial build."""
+    v = str(v or "")
+    return not v or all(p.isdigit() for p in v.split("."))
+
+# Windows and macOS: RNS makes announce stamps on one core inside this process and the GUI freezes for minutes
+STAMP_IN_CHILD = sys.platform in ("win32", "darwin")
+_stamp_locks = {}
+_stamp_locks_lock = threading.Lock()
+
+
+def stamp_in_child(dest_hash, material, value):
+    """Announce stamp made by a child process at low priority and stored where RNS loads it; once per address."""
+    from RNS.Stamps import load_destination_stamp, store_destination_stamp
+    with _stamp_locks_lock:
+        lock = _stamp_locks.setdefault(dest_hash, threading.Lock())
+    with lock:
+        if load_destination_stamp(dest_hash, material, value) is not None:
+            return
+        out = _stamp_race(material, value)
+        store_destination_stamp(dest_hash, bytes.fromhex(out[-2]), float(out[-1]))
+
+
+def _stamp_race(material, value):
+    """Windows and macOS: RNS hashes on one core, so half the cores run a child each (random search, the first
+    stamp found wins, the others stop). Linux: one child, RNS itself uses all cores there."""
+    import subprocess
+    import launch
+    n = max(1, (os.cpu_count() or 2) // 2) if sys.platform in ("win32", "darwin") else 1
+    flags = 0x00004008 if sys.platform == "win32" else 0  # below normal priority, no console
+    nice = (lambda: os.nice(10)) if sys.platform != "win32" else None
+    kids = [subprocess.Popen(launch.cmd("stamp", material.hex(), str(value)), stdout=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                             creationflags=flags, preexec_fn=nice) for _ in range(n)]
+    found, done = [], threading.Event()
+
+    def read(p):
+        out = p.stdout.read().split()
+        p.wait()
+        if len(out) >= 2 and p.returncode == 0:
+            found.append(out)
+            done.set()
+        elif all(k.poll() is not None for k in kids):
+            done.set()
+    for p in kids:
+        threading.Thread(target=read, args=(p,), daemon=True).start()
+    try:
+        done.wait(6 * 3600)
+    finally:
+        for p in kids:
+            if p.poll() is None:
+                p.kill()
+    if not found:
+        raise RuntimeError("no stamp from the stamp workers")
+    return found[0]
+
+
+def _stamps_to_child():
+    # RNS announces each new address by itself (path response) and would make its stamp here
+    orig = getattr(RNS.Destination, "_await_stamp", None)
+    if not STAMP_IN_CHILD or orig is None or getattr(orig, "_in_child", False):
+        return
+
+    def _await_stamp(d):
+        if d.stamp is None:
+            try:
+                stamp_in_child(d.hash, d.stamp_material(), d.target_value)
+            except Exception as e:
+                RNS.log(f"Stamp child failed, made here: {e}", RNS.LOG_WARNING)
+        return orig(d)
+    _await_stamp._in_child = True
+    RNS.Destination._await_stamp = _await_stamp
+
+
+_stamps_to_child()
 
 STATION_ASPECT = "radiolxst.station"
 FIELD_SIGNALLING = 0x00
@@ -36,12 +114,24 @@ STATUS_BUSY, STATUS_REJECTED, STATUS_AVAILABLE, STATUS_RINGING = 0x00, 0x01, 0x0
 STATUS_CONNECTING, STATUS_ESTABLISHED = 0x05, 0x06
 PREFERRED_MODE, PREFERRED_PROFILE = 0xF0, 0xFF
 STEADY_MS = 120
+LORA_MS = 360  # LORA: 3 Opus frames of 120 ms (8 kHz mono, ~6 kbit/s) in one packet, few packets for a slow radio
 MODE_HALF_DUPLEX = 0x02
 SAMPLE_RATE = 48000
 CHANNELS = 2
 
 # STEADY: SHQ in 120 ms packets, asked to the station (it can send High to the others)
-PROFILES = {"SHQ": 0x60, "STEADY": 0x60, "HQ": 0x50, "MQ": 0x40, "LBW": 0x30, "VLBW": 0x20, "ULBW": 0x10}
+# LORA: experimental, ULBW asked as LoRa packets (an older station sends plain ULBW)
+PROFILES = {"SHQ": 0x60, "STEADY": 0x60, "HQ": 0x50, "MQ": 0x40, "LBW": 0x30, "VLBW": 0x20, "ULBW": 0x10,
+            "LORA": 0x10}
+QUALITY_TAGS = {"HQ": "HQST", "MQ": "BLST"}  # the same Opus as the LXST stream modes of that name (Sideband)
+
+
+def quality_label(key):
+    return f"{key} ({QUALITY_TAGS[key]})" if key in QUALITY_TAGS else key
+
+
+def quality_key(label):
+    return str(label).split(" (")[0]
 
 CARD_BUFFER_S = 0.5             # sound card buffer: covers the 150-200 ms the audio thread waits for the GIL during a stamp
 CARD_KEEP_S = 30                # card left open (silent) this long after Stop
@@ -89,6 +179,76 @@ def station_room(meta):
     if re.fullmatch(r"[0-9a-f]{32}", h) and re.fullmatch(r"[^\s#]\S{0,31}", r):
         return h, r
     return None
+
+
+def plain(s, n=200):
+    """Text from afar for one line: no control or direction characters (fake log lines, reversed text), at most n."""
+    import unicodedata
+    s = "".join(" " if c in "\r\n\t" else c for c in str(s if s is not None else "")[:n * 4]
+                if c in "\r\n\t‍" or unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    return s.strip()[:n]
+
+
+META_TEXT = {"np": 200, "t": 200, "n": 48, "sn": 48, "v": 16, "tk": 16, "lg": 16, "cv": 16, "rh": 32, "rr": 32,
+             "x": 16, "ly": 16, "al": 64, "yr": 8, "gn": 32}
+
+
+def info_text(m):
+    """'Album (Year) - Genre' from a meta's al / yr / gn, the parts present; '' for none."""
+    al, yr, gn = (m.get(k) if isinstance(m.get(k), str) else "" for k in ("al", "yr", "gn"))
+    s = f"{al} ({yr})" if al and yr else al or yr
+    return f"{s} - {gn}" if s and gn else s or gn
+
+
+def clean_meta(meta):
+    """A station's meta as this player uses it: known keys only, numbers as numbers, texts cut and cleaned."""
+    out = {}
+    for k, v in meta.items():
+        if not isinstance(k, str) or len(k) > 4:
+            continue
+        if isinstance(v, bool) or v is None:
+            out[k] = v
+        elif isinstance(v, int):
+            out[k] = max(-10 ** 12, min(10 ** 12, v))
+        elif isinstance(v, float):
+            if math.isfinite(v):
+                out[k] = v
+        elif isinstance(v, str):
+            out[k] = plain(v, META_TEXT.get(k, 64))
+        elif isinstance(v, list) and len(v) <= 4 and all(isinstance(x, int) and not isinstance(x, bool) for x in v):
+            out[k] = [max(0, min(10 ** 9, x)) for x in v]  # likes / dislikes
+    return out
+
+
+def clean_comment(x):
+    """One comment record from afar, or None: fields of the right type, texts as the station keeps them."""
+    if not isinstance(x, dict) or not isinstance(x.get("i"), int) or isinstance(x.get("i"), bool):
+        return None
+    r = {"i": x["i"]}
+    for k in ("ts", "at"):
+        v = x.get(k)
+        r[k] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else 0.0
+    r["w"], r["tn"] = plain(x.get("w") or "", 32), plain(x.get("tn") or "", 112)
+    tx = str(x.get("tx") or "")[:2000].replace("\r\n", "\n").replace("\r", "\n")
+    lines = [plain(l, 300) for l in tx.split("\n")][:8]
+    r["tx"] = "\n".join(lines).strip()[:300]
+    if x.get("x"):
+        r["x"] = 1
+    return r
+
+
+def _num(v):
+    """A count or rate from afar: a finite number, else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > 10 ** 9:
+        return None
+    return v
+
+
+def _reply(r):
+    """A station's reply: its error text is shown to the user, so cleaned; the rest is checked where it is used."""
+    if "err" in r:
+        r = dict(r, err=plain(r["err"], 120))
+    return r
 
 
 def fix_text(s):
@@ -298,6 +458,7 @@ def fit_channels(f, ch):
 
 
 _players = [None]  # [watch started] + Players, for the stall watch
+LOG_STALLS = [False]  # "Client paused" lines in the Log (the CARD count runs anyway)
 
 
 def stall_watch():
@@ -317,8 +478,9 @@ def stall_watch():
                 dry = late - min((p.card_s for p in heard), default=CARD_BUFFER_S)
                 for p in heard:
                     p.card_gaps += 1
-                RNS.log(f"Client paused {late * 1000:.0f} ms" + (f", sound card silent ~{dry * 1000:.0f} ms"
-                                                                 if heard else ""), RNS.LOG_WARNING)
+                if LOG_STALLS[0]:
+                    RNS.log(f"Client paused {late * 1000:.0f} ms" + (f", sound card silent ~{dry * 1000:.0f} ms"
+                                                                     if heard else ""), RNS.LOG_WARNING)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -722,9 +884,9 @@ class Directory:
                 return
             if "air" in info:
                 # station before 0.4: its state is in the announce
-                s = Station(cid, str(info.get("n", ""))[:48], info.get("l"), no_onair(str(info.get("np", ""))[:112]),
-                            info.get("kb"), bool(info.get("air", True)))
-                s.slots = info.get("s") or 0
+                s = Station(cid, plain(info.get("n", ""), 48), _num(info.get("l")), no_onair(plain(info.get("np", ""), 112)),
+                            _num(info.get("kb")), bool(info.get("air", True)))
+                s.slots = _num(info.get("s")) or 0
                 s.fav = bool(old and old.fav)
                 s.legacy = True
                 s.off_since = old.off_since if old else None
@@ -733,11 +895,11 @@ class Directory:
             else:
                 # the announce only says the station exists: its state is asked (status request)
                 s = old or Station(cid, on_air=False)
-                s.name, s.kbps, s.legacy, s.heard = str(info.get("n", ""))[:48], info.get("kb"), False, time.time()
+                s.name, s.kbps, s.legacy, s.heard = plain(info.get("n", ""), 48), _num(info.get("kb")), False, time.time()
                 s.checked, s.fails = 0, 0  # ask now
                 RNS.log(f"Heard station {s.name or cid}", RNS.LOG_NOTICE)
             s.emitted = emitted
-            s.version = str(info.get("v") or s.version)[:16]
+            s.version = plain(info.get("v") or s.version, 16)
             self.stations[cid] = s
             self.save()
             if callable(self.on_change):
@@ -792,14 +954,14 @@ class Directory:
                 s.set_air(False)
                 s.fails += 1
             else:
-                s.on_air, s.listeners = bool(st.get("air")), st.get("l")
+                s.on_air, s.listeners = bool(st.get("air")), _num(st.get("l"))
                 s.set_air(s.on_air)
-                s.now_playing = no_onair(str(st.get("np") or "")[:112]) if s.on_air else "off air"
-                s.slots = st.get("s") or 0
-                s.kbps = st.get("kb", s.kbps)
-                s.name = str(st.get("n") or s.name)[:48]
+                s.now_playing = no_onair(plain(st.get("np") or "", 112)) if s.on_air else "off air"
+                s.slots = _num(st.get("s")) or 0
+                s.kbps = _num(st.get("kb", s.kbps))
+                s.name = plain(st.get("n") or s.name, 48)
                 s.heard, s.fails = time.time(), 0
-                s.version = str(st.get("v") or s.version)[:16]
+                s.version = plain(st.get("v") or s.version, 16)
             self.save()
             if callable(self.on_change):
                 self.on_change()
@@ -892,6 +1054,57 @@ def default_listener_name(identity):
     return f"Radio-LXST Client #{identity.hash.hex()[:4]}" if identity else "Radio-LXST Client"
 
 
+class CommentBook:
+    """Comments of the station on now, as the station sent them: only what changed is asked again."""
+    PAGES = 20  # pages of changes at most per refresh
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cid = ""
+        self.rows = {}    # id -> record (deleted ones kept as a mark: a relay passes them on)
+        self.cur = 0.0    # the station's change time of the newest record we have
+        self.busy = False
+        self.err = ""
+        self.at = 0.0     # last refresh done (monotonic)
+
+    def reset(self, cid):
+        with self.lock:
+            if cid != self.cid:
+                self.cid, self.rows, self.cur, self.err, self.at = cid, {}, 0.0, "", 0.0
+
+    def merge(self, r, first=False):
+        """One reply {"c": [...], "more": bool, "cn": newest}; True when more pages wait."""
+        with self.lock:
+            for x in (r.get("c") if isinstance(r.get("c"), list) else [])[:200]:
+                x = clean_comment(x)
+                if x is None:
+                    continue
+                self.rows[x["i"]] = x
+                ts = x.get("ts")
+                if isinstance(ts, (int, float)) and ts > self.cur:
+                    self.cur = float(ts)
+            cn, more = r.get("cn"), bool(r.get("more"))
+            if (first or not more) and isinstance(cn, (int, float)) and math.isfinite(cn) and cn > self.cur:
+                self.cur = float(cn)  # all changes up to cn are here (the first page: only the latest)
+            while len(self.rows) > 3000:
+                self.rows.pop(min(self.rows))
+        return more
+
+    def list(self):
+        """Records, oldest first."""
+        with self.lock:
+            return [self.rows[i] for i in sorted(self.rows) if not self.rows[i].get("x")]
+
+    def since(self, ts, first_page=100, page=40):
+        """As the station answers: the latest when ts is 0, else what changed after ts (a relay's listeners)."""
+        with self.lock:
+            if not ts:
+                rows = [self.rows[i] for i in sorted(self.rows) if not self.rows[i].get("x")][-first_page:]
+                return {"c": rows, "more": False, "cn": self.cur}
+            rows = sorted((x for x in self.rows.values() if x.get("ts", 0) > ts), key=lambda x: x["ts"])
+            return {"c": rows[:page], "more": len(rows) > page, "cn": self.cur}
+
+
 class Client:
     def __init__(self, identity, prefill=3.0, device=None, nick=""):
         self.identity = identity
@@ -904,6 +1117,7 @@ class Client:
         self.station_name = ""
         self.profile = PROFILES["SHQ"]
         self.steady = False  # quality STEADY: 120 ms packets
+        self.lora = False    # quality LORA: LORA_MS packets, no pictures or lyrics asked
         self.started = None
         self.bytes = 0
         self.frames = 0
@@ -921,6 +1135,11 @@ class Client:
         self.last_audio = 0.0
         self._retry_lock = threading.Lock()
         self._lock = threading.RLock()  # tune/hangup vs packets of the old link
+        self.cover_dir = None  # logo and covers kept on disk by hash (the GUI player sets it)
+        self._pics = {}        # hash -> packed picture, the last ones
+        self._pic_wait = {}    # hash -> time asked (or failed): not asked again for a while
+        self.book = CommentBook()
+        self.hearted = None    # (call id, heart, count, when): our last heart, newer than the meta maybe
 
     @property
     def listener_name(self):
@@ -937,7 +1156,9 @@ class Client:
 
     def _send_name(self, link):
         try:
-            info = {"n": self.listener_name, "ms": STEADY_MS if self.steady else 0, "a": "radio-lxst", "v": __version__}
+            info = {"n": self.listener_name, "ms": LORA_MS if self.lora else STEADY_MS if self.steady else 0, "a": "radio-lxst", "v": __version__}
+            if getattr(self, "relay", False):
+                info.update(relay=1, a="radio-lxst relay")  # the station decides whether relays may take it
             RNS.Packet(link, mp.packb({FIELD_LISTENER: info}), create_receipt=False).send()
         except Exception:
             pass
@@ -1037,14 +1258,16 @@ class Client:
         RNS.Packet(link, mp.packb({FIELD_SIGNALLING: signals}), create_receipt=False).send()
 
     def set_quality(self, name):
-        """Quality by name (PROFILES): Opus profile and, for STEADY, the 120 ms packets."""
-        steady = name == "STEADY"
-        if steady != self.steady:
-            self.steady = steady
+        """Quality by name (PROFILES): Opus profile and, for STEADY / LORA, the longer packets."""
+        name = quality_key(name)
+        steady, lora = name == "STEADY", name == "LORA"
+        if (steady, lora) != (self.steady, self.lora):
+            self.steady, self.lora = steady, lora
             link = self.link
             if self.state == "playing" and link is not None and link.status == RNS.Link.ACTIVE:
                 self._send_name(link)
-                RNS.log(f"{'Steady' if steady else 'Station'} packets asked to the station", RNS.LOG_NOTICE)
+                what = "Steady" if steady else "LoRa" if lora else "Station"
+                RNS.log(f"{what} packets asked to the station", RNS.LOG_NOTICE)
         self.set_profile(PROFILES.get(name, 0x60))
 
     def set_profile(self, profile):
@@ -1089,7 +1312,7 @@ class Client:
                 RNS.log(f"Tuned in to {self.station_name or self.call_id}", RNS.LOG_NOTICE)
         meta = msg.get(FIELD_META)
         if isinstance(meta, dict):
-            meta = {k: fix_text(v) if k in ("np", "t", "n", "sn") else v for k, v in meta.items()}
+            meta = {k: fix_text(v) if k in ("np", "t", "n", "sn") else v for k, v in clean_meta(meta).items()}
             if meta.get("np") != self.meta.get("np"):
                 self.prev_meta = (self.meta, getattr(self, "meta_t", 0))  # still heard until the buffer plays out
                 try:
@@ -1106,6 +1329,9 @@ class Client:
                 if m.get("x") in ("kicked", "banned"):
                     self._fail("removed by the station" if m["x"] == "kicked" else "banned by the station")
                     continue
+                if m.get("x") == "norelay":
+                    self._fail("station relay not allowed")
+                    continue
                 full = f" ({m['l']}/{m['s']})" if m.get("s") and m.get("l") is not None else ""
                 self._fail(f"station full{full}, try later")
             elif s == STATUS_REJECTED:
@@ -1117,18 +1343,21 @@ class Client:
         if frames is not None:
             if not self._check_seq(msg.get(FIELD_SEQ)):
                 return
+            got = 0  # samples in this packet (LoRa packets carry several frames)
             for f in frames if isinstance(frames, list) else [frames]:
                 if not f or f[0] != 0x01:
                     continue  # only Opus
                 try:
                     pcm = self.decoder.decode(f[1:])
                     self.player.push(pcm)
-                    self._pkt_ms = round(len(pcm) * 1000 / SAMPLE_RATE)
+                    got += len(pcm)
                     self.last_audio = time.time()
                     self.frames += 1
-                    self.bytes += size
                 except Exception as e:
                     RNS.log(f"Decode error: {e}", RNS.LOG_DEBUG)
+            if got:
+                self._pkt_ms = round(got * 1000 / SAMPLE_RATE)
+                self.bytes += size
 
     def _check_seq(self, seq):
         """False for a packet already played. Lost packets before this one become Opus concealment:
@@ -1288,6 +1517,220 @@ class Client:
         title = np_[len("Live streaming - "):].strip()
         return (f"LIVE STREAMING: {sn}" if sn else "LIVE STREAMING") + (f" - {title}" if title else "")
 
+    def ask_lyrics(self, text, timeout=20):
+        """The station's lyrics reply for this track, over our listening link; None when it sends none."""
+        link = self.link
+        if not link or self.state != "playing" or not self.meta.get("ly") or link.status != RNS.Link.ACTIVE                 or self.lora:
+            return None
+        box, done = [], threading.Event()
+        link.request("lyrics", str(text)[:200], response_callback=lambda r: (box.append(r.response), done.set()),
+                     failed_callback=lambda r: done.set(), timeout=timeout)
+        done.wait(timeout + 1)
+        return box[0] if box and isinstance(box[0], dict) else None
+
+    def picture(self, h):
+        """A logo / cover the station sent, by hash: from memory or disk, else asked once in the background (None now)."""
+        return self._picture(h, "cover", ".pic", 60, 400)
+
+    def picture_hd(self, h):
+        """The big version (zoom window) of a picture, by the small one's hash: asked every few s until it comes
+        (the station makes it when asked), None until then."""
+        return self._picture(h, "cover_hd", ".hd", 4, 60)
+
+    def _picture(self, h, req, ext, again, keep):
+        if not isinstance(h, str) or not 8 <= len(h) <= 16 or not all(c in "0123456789abcdef" for c in h):
+            return None
+        key = h if req == "cover" else "hd:" + h
+        d = self._pics.get(key)
+        if d is not None:
+            return d
+        path = os.path.join(self.cover_dir, h + ext) if self.cover_dir else None
+        if path and os.path.isfile(path):
+            try:
+                with open(path, "rb") as f:
+                    d = mp.unpackb(f.read())
+                if isinstance(d, dict) and "f" in d:
+                    self._keep_pic(key, d)
+                    return d
+            except Exception:
+                pass
+        busy = self.__dict__.setdefault("_pic_busy", set())
+        if key in busy or time.time() - self._pic_wait.get(key, 0) < again or self.lora:  # LoRa: no room for pictures
+            return None  # one request at a time: an HD answer can take a while on a slow path
+        link = self.link
+        if not link or link.status != RNS.Link.ACTIVE:
+            return None
+        self._pic_wait[key] = time.time()
+        busy.add(key)
+
+        def failed(r=None):
+            busy.discard(key)
+
+        def got(r):
+            busy.discard(key)
+            d = r.response
+            if not isinstance(d, dict) or "f" not in d:
+                if req == "cover_hd":  # still being made: asked again 1 s from now
+                    self._pic_wait[key] = time.time() - again + 1
+                return
+            import covers
+            try:
+                if req == "cover" and covers.pic_hash(d) != h:
+                    return
+            except (KeyError, TypeError):
+                return
+            self._keep_pic(key, d)
+            if path:
+                try:
+                    os.makedirs(self.cover_dir, exist_ok=True)
+                    with open(path, "wb") as f:
+                        f.write(mp.packb(d))
+                    old = sorted((e for e in os.scandir(self.cover_dir) if e.name.endswith(ext)),
+                                 key=lambda e: e.stat().st_mtime)
+                    for e in old[:-keep]:  # the last ones are kept
+                        os.remove(e.path)
+                except OSError:
+                    pass
+        try:
+            link.request(req, h, response_callback=got, failed_callback=failed, timeout=60)
+        except Exception:
+            busy.discard(key)
+        return None
+
+    def _keep_pic(self, h, d):
+        self._pics[h] = d
+        self._pic_wait.pop(h, None)
+        while len(self._pics) > 40:
+            self._pics.pop(next(iter(self._pics)))
+
+    def picture_id(self, h):
+        """The hash when the picture is here, else None (and it is asked for)."""
+        return h if self.picture(h) is not None else None
+
+    def vote(self, track, v, timeout=15, by=None, nm=""):
+        """Like (1), dislike (-1) or take back (0) the track heard now; the station's reply, or {"err": ...}.
+        by / nm: a relay passing on the vote of one of its listeners (identity hash hex, name)."""
+        link = self.link
+        if not link or self.state != "playing" or link.status != RNS.Link.ACTIVE:
+            return {"err": "not listening"}
+        box, done = [], threading.Event()
+        data = {"t": str(track)[:112], "v": int(v)}
+        if by:
+            data.update(by=by, nm=str(nm or "")[:32])
+        link.request("vote", data,
+                     response_callback=lambda r: (box.append(r.response), done.set()),
+                     failed_callback=lambda r: done.set(), timeout=timeout)
+        done.wait(timeout + 1)
+        r = _reply(box[0]) if box and isinstance(box[0], dict) else {"err": "no answer (station older than 1.0?)"}
+        if "lk" in r and not by:
+            with self._lock:
+                self.voted = (str(track)[:112], r.get("my", 0), r["lk"], time.monotonic())
+        return r
+
+    def _ask(self, path, data, timeout):
+        """A request over the listening link; the station's reply dict, or {"err": ...}."""
+        link = self.link
+        if not link or self.state != "playing" or link.status != RNS.Link.ACTIVE:
+            return {"err": "not listening"}
+        box, done = [], threading.Event()
+        link.request(path, data, response_callback=lambda r: (box.append(r.response), done.set()),
+                     failed_callback=lambda r: done.set(), timeout=timeout)
+        done.wait(timeout + 1)
+        return _reply(box[0]) if box and isinstance(box[0], dict) else {"err": "no answer"}
+
+    def heart(self, on, timeout=15, by=None, nm=""):
+        """Heart to the station on (1) / off (0); by / nm: a relay passing it on (None = ask how it is)."""
+        cid = self.call_id
+        data = {"v": None if on is None else int(bool(on))}
+        if by:
+            data.update(by=by, nm=str(nm or "")[:32])
+        r = self._ask("heart", data, timeout)
+        if "hc" in r and not by:
+            self.hearted = (cid, int(r.get("mh") or 0), int(r["hc"]), time.monotonic())
+        return r
+
+    def comments(self, since, timeout=30):
+        """One page of the comments changed after since (0 = the latest ones)."""
+        return self._ask("comments", {"since": since or 0}, timeout)
+
+    def page(self, timeout=20):
+        """The station's NomadNet page: {"mu": micron text} | {"off": 1} | {"wait": 1} (relay, ask again) | {"err"}.
+        Over the listening link; a station without that request: from its NomadNet node (same identity)."""
+        r = self._ask("page", {}, timeout)
+        if r.get("err") == "no answer":
+            r = self.page_node()
+        if "mu" in r:
+            return dict(r, mu=r["mu"][:32768]) if isinstance(r["mu"], str) else {"err": "bad page"}
+        return {k: r[k] for k in ("off", "wait", "err") if k in r} or {"err": "no answer"}
+
+    def page_node(self, timeout=30):
+        """The page asked to the station's own NomadNet node, as NomadNet does: {"off": 1} when it has none."""
+        link = self.link
+        ident = getattr(getattr(link, "destination", None), "identity", None)
+        if ident is None:
+            return {"err": "not listening"}
+        dest = RNS.Destination(ident, RNS.Destination.OUT, RNS.Destination.SINGLE, "nomadnetwork", "node")
+        end = time.time() + timeout
+        if not RNS.Transport.has_path(dest.hash):
+            RNS.Transport.request_path(dest.hash)
+            wait = min(end, time.time() + 15)
+            while not RNS.Transport.has_path(dest.hash) and time.time() < wait:
+                time.sleep(0.25)
+            if not RNS.Transport.has_path(dest.hash):
+                return {"off": 1}  # no node on that identity, or not announced
+        box, done = [], threading.Event()
+        nl = RNS.Link(dest)
+        try:
+            while nl.status not in (RNS.Link.ACTIVE, RNS.Link.CLOSED) and time.time() < end:
+                time.sleep(0.1)
+            if nl.status != RNS.Link.ACTIVE:
+                return {"err": "the NomadNet node does not answer"}
+            nl.request("/page/index.mu", None, response_callback=lambda r: (box.append(r.response), done.set()),
+                       failed_callback=lambda r: done.set(), timeout=max(1.0, end - time.time()))
+            done.wait(max(0.5, end - time.time()) + 1)
+        finally:
+            try:
+                nl.teardown()
+            except Exception:
+                pass
+        if not box or not isinstance(box[0], (bytes, str)):
+            return {"off": 1} if box else {"err": "the NomadNet node does not answer"}
+        mu = box[0].decode("utf-8", "replace") if isinstance(box[0], bytes) else box[0] if isinstance(box[0], str) else ""
+        return {"mu": mu[:32768], "node": dest.hash.hex()}
+
+    def comment(self, text, track="", timeout=20, by=None, nm=""):
+        """Write a comment: on the track the player shows (track) or on the station (track "")."""
+        data = {"tx": str(text)[:400], "t": str(track or "")[:112]}
+        if by:
+            data.update(by=by, nm=str(nm or "")[:32])
+        return self._ask("comment", data, timeout)
+
+    def comments_refresh(self):
+        """Bring the comment book up to date (a thread of its own); "" or the error."""
+        b = self.book
+        b.reset(self.call_id or "")
+        with b.lock:
+            if b.busy:
+                return ""
+            b.busy = True
+        try:
+            for _ in range(b.PAGES):
+                first = b.cur == 0
+                r = self.comments(b.cur)
+                if "err" in r:
+                    b.err = plain(r["err"], 80)
+                    return b.err
+                if "c" not in r:
+                    b.err = "comments off" if r.get("off") else "no comments here"
+                    return b.err
+                b.err = ""
+                if not b.merge(r, first):
+                    break
+            b.at = time.monotonic()
+            return ""
+        finally:
+            b.busy = False
+
     def snapshot(self):
         el = time.time() - self.started if self.started and self.state == "playing" else 0
         p = self.player
@@ -1295,10 +1738,24 @@ class Client:
             cid, name, meta = self.call_id or "", self.station_name, self.meta
         shown, shown_t = self.shown_meta(meta)
         track, prog = self.heard_track(shown, shown_t)
+        np_ = str(shown.get("np") or "")[:112]
+        lk, my = shown.get("lk"), shown.get("my", 0)
+        voted = getattr(self, "voted", None)
+        if voted and voted[0] == np_ and lk is not None and voted[3] > shown_t:  # our vote, newer than this meta
+            my, lk = voted[1], voted[2]
+        live = self.meta
+        hc, mh, cn = live.get("hc"), live.get("mh", 0), live.get("cn")
+        hearted = self.hearted
+        if hearted and hearted[0] == cid and hc is not None and hearted[3] > getattr(self, "meta_t", 0):
+            mh, hc = hearted[1], hearted[2]
         return {
+            "hc": hc if isinstance(hc, int) else None, "mh": int(mh or 0),
+            "cn": cn if isinstance(cn, (int, float)) else None,
+            "vote_np": (np_ or "-") if isinstance(lk, list) and len(lk) == 2 else "", "lk": lk, "my": my,
+            "lg": shown.get("lg") or meta.get("lg"), "cv": shown.get("cv"),
             "state": self.state, "message": self.message, "call_id": cid,
             "name": name, "listeners": meta.get("l"), "slots": meta.get("s") or 0, "track": no_onair(track), "show": str(meta.get("t") or "")[:48], "chat": station_room(meta), "progress": prog,
-            "live": self.live_text(shown), "v": str(meta.get("v") or "")[:16],
+            "live": self.live_text(shown), "v": str(meta.get("v") or "")[:16], "info": info_text(shown),
             "q": str(meta.get("q") or "")[:24], "ms": meta.get("ms"), "kb": meta.get("kb"),  # what this client gets (0.7 stations)
             "time": el, "kbps": self.bytes * 8 / el / 1000 if el > 1 else 0,
             "buffer_s": p.buffer_s, "player": p.state, "underruns": p.underruns, "concealed": self.concealed, "card_gaps": p.card_gaps, "overflows": p.overflows, "levels": p.levels,
@@ -1337,6 +1794,63 @@ def load_identity(path):
     return ident
 
 
+SCAN_START_S = 15  # a station that does not start playing in this time is skipped
+
+
+class Scan:
+    """Terminal player scan: every station on air in turn, by name, sec seconds of real listening each."""
+
+    def __init__(self, directory, sec):
+        self.dir, self.sec = directory, sec
+        self.since, self.heard = time.time(), None
+        self.retry_at = 0.0
+
+    def pick(self, cur, wait=60):
+        t = time.time()
+        while True:
+            self.dir.poll((cur,))
+            on = sorted((s for s in list(self.dir.stations.values()) if s.on_air and official_version(s.version)),
+                        key=lambda s: ((s.name or "").lower(), s.call_id))
+            others = [s for s in on if s.call_id != cur]
+            if others or time.time() - t > wait:
+                break
+            time.sleep(1)
+        self.since, self.heard = time.time(), None
+        if not others:
+            return None
+        ids = [s.call_id for s in on]
+        return (on[(ids.index(cur) + 1) % len(on)] if cur in ids else others[0]).call_id
+
+    def tick(self, snap, cur):
+        """The next Call ID when it is time to move on, else None."""
+        self.dir.poll((cur,))
+        now = time.time()
+        if snap["state"] == "playing" and snap["listeners"] is not None and snap["call_id"]:
+            st = self.dir.stations.get(snap["call_id"])  # the one playing is on air (tuned by Call ID: not heard yet)
+            if st is None:
+                st = self.dir.stations[snap["call_id"]] = Station(snap["call_id"], snap["name"])
+            st.name, st.heard, st.on_air = snap["name"] or st.name, now, True
+            st.version = snap["v"] or st.version
+            st.set_air(True)
+        if snap["state"] == "playing" and snap["player"] == "playing":
+            if self.heard is None:
+                self.heard = now
+            if now - self.heard < self.sec:
+                return None
+        elif snap["state"] not in ("failed", "ended") and (self.heard is not None or now - self.since <= SCAN_START_S):
+            return None
+        nxt = self.pick(cur, wait=0)
+        if nxt:
+            return nxt
+        # nothing else on air: stay; a station that dropped is called again every SCAN_START_S
+        playing = snap["state"] == "playing" and snap["player"] == "playing"
+        self.since, self.heard = now, now if playing else None
+        if not playing and now >= self.retry_at:
+            self.retry_at = now + SCAN_START_S
+            return cur
+        return None
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description="Listen to a radio-lxst station")
@@ -1353,6 +1867,8 @@ def main():
     ap.add_argument("--nick", default="", help="your name shown by the station (default Radio-LXST Client #xxxx)")
     ap.add_argument("--cmd", default=None, help="send a command to the station (help, info, status, link, "
                                                  "subscribe, unsubscribe) and print the reply")
+    ap.add_argument("--scan", type=int, metavar="SEC", default=0,
+                    help="every station on air in turn, SEC seconds each (from the Call ID, or the first by name)")
     ap.add_argument("--rnsconfig", default=None)
     a = ap.parse_args()
     lock = lock_storage(os.path.join(here, "storage"))
@@ -1387,7 +1903,7 @@ def main():
             if rows and rows[0]["state"].startswith("failed"):
                 sys.exit(f"Command {rows[0]['state']}")
         sys.exit("No reply from the station")
-    if a.list or not a.call_id:
+    if a.list or not (a.call_id or a.scan):
         if a.list:
             print(f"Listening for stations for {a.list} s...")
             time.sleep(a.list)
@@ -1413,12 +1929,29 @@ def main():
     cl.player.level_on = a.leveler
     cl.reconnect = a.reconnect
     directory.on_heard = cl.station_back
-    cl.steady = a.quality == "STEADY"
-    cl.tune(a.call_id, PROFILES[a.quality], directory.name_of(a.call_id.lower()))
+    cl.steady, cl.lora = a.quality == "STEADY", a.quality == "LORA"
+    scan = Scan(directory, a.scan) if a.scan > 0 else None
+    cid = (a.call_id or "").strip().lower()
+    if scan and not cid:
+        print("Scan: looking for stations on air...")
+        cid = scan.pick("")
+        if not cid:
+            sys.exit("No station on air heard")
+    print(f"Tuning {directory.name_of(cid) or '?'} {cid}" + (f", scan {a.scan} s each" if scan else ""))
+    cl.tune(cid, PROFILES[a.quality], directory.name_of(cid))
     try:
         while True:
             time.sleep(2)
             s = cl.snapshot()
+            if s["state"] == "playing" and s["track"] and s["track"] != getattr(main, "_track", None):
+                main._track = s["track"]
+                print(f"\r{' ' * getattr(main, '_w', 0)}\r♪ {s['track']}" + (f"  |  {s['info']}" if s["info"] else ""))
+            nxt = scan.tick(s, cl.call_id or cid) if scan else None
+            if nxt:
+                cid = nxt
+                print(f"\nScan: {directory.name_of(cid) or '?'} {cid}")
+                cl.tune(cid, PROFILES[a.quality], directory.name_of(cid), "Scan")
+                continue
             lu, pk = cl.player.out_db, cl.player.out_peak(2.0)
             out = (f"OUT {lu:5.1f} LUFS" if lu is not None else "OUT    -- LUFS") + \
                   (f" pk {pk:5.1f} dBFS" if pk is not None else " pk    -- dBFS")
@@ -1428,7 +1961,7 @@ def main():
                     + (f" card {s['card_gaps']}" if s["card_gaps"] else ""))
             print(f"\r{line:<{max(len(line), getattr(main, '_w', 0))}}", end="", flush=True)  # blanks clear a longer old line
             main._w = len(line)
-            if s["state"] in ("failed", "ended"):
+            if s["state"] in ("failed", "ended") and not scan:  # a scan moves on to the next station
                 print()
                 break
     except KeyboardInterrupt:

@@ -11,7 +11,7 @@ import threading
 STATS_FILE = "stats.json"
 SAVE_EVERY = 60  # s
 COUNTS = ("listens", "listen_s", "client_listens", "phone_listens", "refused", "tracks", "air_s", "run_s",
-          "lost", "status_requests", "lxmf_msgs", "subscribed", "unsubscribed", "starts")
+          "lost", "status_requests", "lyrics_requests", "lxmf_msgs", "subscribed", "unsubscribed", "starts")
 TOP_TRACKS = 10
 FANS_FILE = "top_listeners.json"  # {salted key: {"n": last name sent, "s": seconds listened}}
 
@@ -83,7 +83,11 @@ class Stats:
             self.s[key] += n
 
     def _key(self, identity):
-        return hashlib.sha256((self.salt + identity.hash.hex()).encode()).hexdigest()[:32]
+        return self.key_hex(identity.hash.hex())
+
+    def key_hex(self, ident_hex):
+        """Same key from the identity hash in hex (a vote a relay passes on for one of its listeners)."""
+        return hashlib.sha256((self.salt + ident_hex).encode()).hexdigest()[:32]
 
     def listen(self, lst, n_now):
         with self.lock:
@@ -209,6 +213,7 @@ def rows(run, tot):
         ("Data sent", *both("bytes", size)),
         ("Packets lost", *both("lost")),
         ("Status requests", *both("status_requests")),
+        ("Lyrics requests", *both("lyrics_requests")),
         ("LXMF messages", *both("lxmf_msgs")),
         ("Subscribed", *both("subscribed")),
         ("Unsubscribed", *both("unsubscribed")),

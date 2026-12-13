@@ -12,6 +12,12 @@ import lyrics as L
 BAND_H = 40      # display rows added by the band
 OFFSET_STEP = 0.5
 SCROLL_HOLD = 5  # s: after a scroll by hand the window does not follow the song
+MISSING = {
+    "player": "No lyrics found for this song.\n\nSearch... finds them by hand,\n"
+              "or put a .lrc / .txt file named\n\"Artist - Title\" in storage/lyrics.",
+    "station": "No lyrics found for this song.\n\nSearch... finds them by hand,\nor put a .lrc / .txt file "
+               "next to the track\n(same name), or one named\n\"Artist - Title\" in storage/lyrics.",
+    "remote": "The station found no lyrics for this song.\n\nSearch them by hand\nin the station's own Lyrics window."}
 
 
 def _c(name):
@@ -21,10 +27,15 @@ def _c(name):
 class LyricsUI:
     """Lyrics of what the player hears; looked up only while the option is on."""
 
-    def __init__(self, app, storage, version):
+    def __init__(self, app, storage, version, engine=None, now=None, who="player"):
+        """engine/now: the station's own lookups and the state of the track on air (station GUI);
+        who: player, station or remote (the remote has no engine of its own: no search there)."""
         self.app = app
         self.s = app.s
-        self.lyr = L.Lyrics(storage, version, log=app.log)
+        self.now = now
+        self.who = who
+        client = getattr(app, "client", None)
+        self.lyr = engine if engine is not None else             L.Lyrics(storage, version, log=app.log, station=client.ask_lyrics if client else None)
         self.cur = {"status": "skip", "text": ""}
         self.win = None
         self._shown = None   # (text, status, at) on the window
@@ -120,7 +131,9 @@ class LyricsUI:
             return
         playing = snap["state"] == "playing"
         prog = snap.get("progress")
-        if playing:
+        if playing and self.now:
+            self.cur = self.now() or {"status": "skip", "text": ""}
+        elif playing:
             self.cur = self.lyr.state(snap["track"], snap.get("show") or "", prog[1] if prog else None)
         elif self.cur.get("status") != "skip":
             self.cur = {"status": "skip", "text": ""}
@@ -157,6 +170,8 @@ class LyricsUI:
 
     def _status_text(self):
         st = self.cur.get("status")
+        if st == "searching" and self.cur.get("via") == "station":
+            return "asking the station..."
         return {"searching": "looking on LRCLIB...", "missing": "no lyrics found",
                 "instrumental": "instrumental", "error": "LRCLIB not reachable, trying again later",
                 "skip": "no song to look up"}.get(st, "")
@@ -268,8 +283,8 @@ class LyricsUI:
             return
         ui_common.context_menu(self.app.root, ev, [
             ("Show in a window", lambda: self.set_mode("window")),
-            ("Display and window (Both)", lambda: self.set_mode("both")),
-            ("Search by hand...", lambda: (self.show_window(), self._search_open())),
+            ("Display and window (Both)", lambda: self.set_mode("both"))] + ([
+            ("Search by hand...", lambda: (self.show_window(), self._search_open()))] if self.lyr else []) + [
             None,
             ("Lines sooner (+0.5 s)", lambda: self.shift(OFFSET_STEP)),
             ("Lines later (-0.5 s)", lambda: self.shift(-OFFSET_STEP)),
@@ -287,7 +302,7 @@ class LyricsUI:
         from tkinter import font as tkfont
         BG, EDGE, LCD_BG, DIM = _c("BG"), _c("EDGE"), _c("LCD_BG"), _c("DIM")
         w = self.win = tk.Toplevel(self.app.root, bg=BG)
-        w.title("Lyrics - radio-lxst player")
+        w.title(f"Lyrics - radio-lxst {self.who}")
         try:
             ui_common.set_icon(w, "client")
         except Exception:
@@ -347,7 +362,8 @@ class LyricsUI:
         ttk.Checkbutton(row, text="Both", variable=self.v_both,
                         command=lambda: self.set_both(self.v_both.get())).pack(
             side="right", padx=(0, 8))
-        ttk.Button(row, text="Search...", command=self._search_toggle).pack(side="right", padx=(0, 6))
+        if self.lyr:
+            ttk.Button(row, text="Search...", command=self._search_toggle).pack(side="right", padx=(0, 6))
 
         self._search_build(w)
         self._shown = self._line = None
@@ -409,8 +425,7 @@ class LyricsUI:
                 if not rows:
                     t.insert("end", "(empty)", "all")
             else:
-                msg = {"missing": "No lyrics found for this song.\n\nSearch... finds them by hand,\n"
-                                  "or put a .lrc / .txt file named\n\"Artist - Title\" in storage/lyrics."}.get(
+                msg = {"missing": MISSING[self.who]}.get(
                     st.get("status"), self._status_text())
                 t.insert("end", "\n\n" + msg, "msg")
             t.configure(state="disabled")

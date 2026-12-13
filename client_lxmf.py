@@ -10,6 +10,8 @@ import subprocess
 import RNS
 import LXMF
 
+NO_CONSOLE = 0x00000008 if sys.platform == "win32" else 0  # DETACHED_PROCESS: no conhost per child
+
 COMMANDS = ("help", "info", "status", "link", "subscribe", "unsubscribe")
 KEEP = 60               # lines kept per station
 FIRST_SEND_DELAY = 3    # after our first announce: the station needs our key to trust the message
@@ -22,26 +24,31 @@ ADMIN_CMD_MAX = 500
 ADMIN_PRESETS = (
     # help
     "help", "help station", "help source", "help folder", "help playlist", "help output", "help master", "help page",
-    "help chat", "help replies",
+    "help chat", "help replies", "help schedule", "help lyrics", "help votes", "help hearts", "help cover",
     # station
     "status", "onair", "stop", "next", "seek M:SS", "announce", "id", "listeners", "kick N", "ban N", "banned",
     "unban CALLID", "restart", "version", "stats", "stats clear top", "log N",
     # source
-    "source", "folders", "source folder N", "source url URL", "source input DEVICE", "inputs", "switch",
+    "source", "folders", "source folder N", "source url URL", "source input DEVICE", "source relay CALLID", "inputs",
+    "switch", "relay", "relays on", "relays off",
     # folder options
     "shuffle on", "shuffle off", "fade on", "fade off", "fade SEC", "mix on", "mix off", "mix SEC", "trim on", "trim off",
     "beatmix on", "beatmix off", "beatmix BEATS", "loop out on", "loop out off", "loop in on", "loop in off",
     "loop beats N", "loop times N",
     "jingles", "jingles on", "jingles off", "jingles every N", "jingles order name", "jingles order random",
-    "jingles folder PATH", "jingles show on", "jingles show off", "jingles add N", "jingles minutes N",
+    "jingles folder PATH", "jingles show on", "jingles show off", "jingles add N", "jingles remove N",
+    "jingles minutes N",
     # playlist
     "list", "list FROM COUNT", "find TEXT", "play TRACK", "queue TRACKS", "remove TRACKS", "clear yes",
-    "move TRACKS up", "move TRACKS down", "move TRACK to POS", "added", "unplayed TRACKS", "reshuffle",
+    "move TRACKS up", "move TRACKS down", "move TRACK to POS", "added", "exclude", "exclude SUBFOLDER",
+    "include N", "unplayed TRACKS", "reshuffle",
     "sort name", "sort bpm", "sort len", "sort plays", "sort fresh", "sort last", "sort random", "sort KEY desc",
     "bpm TRACKS", "rescan", "confirm on", "confirm off",
+    # schedule
+    "schedule", "schedule now N", "schedule stop", "schedule on N", "schedule off N", "schedule remove N",
     # output
     "volume DB", "limiter on", "limiter off", "ceiling DB", "normalize on", "normalize off", "normalize LUFS",
-    "show TEXT", "show off", "name TEXT", "slots N", "quality steady", "quality high", "phone60 on", "phone60 off",
+    "show TEXT", "show off", "hide on", "hide off", "name TEXT", "slots N", "quality steady", "quality high", "phone60 on", "phone60 off",
     "announce start on", "announce start off", "announce every MIN", "autostart on", "autostart off",
     "lxmf on", "lxmf every HOURS", "lxmf admin on", "lxmf admin off",
     "monitor on", "monitor off", "monitor device NAME", "monitor device default", "outputs",
@@ -57,6 +64,20 @@ ADMIN_PRESETS = (
     "master mb PRESET", "master mb BAND thr DB ratio N gain DB",
     "master deess on", "master deess off", "master deess DB", "master sat on", "master sat off", "master sat DRIVE",
     "master set KEY VALUE",
+    # lyrics
+    "lyrics", "lyrics show", "lyrics send on", "lyrics send off", "lyrics again", "lyrics search", "lyrics search TEXT",
+    "lyrics pick N",
+    # votes
+    "votes", "votes top", "votes worst", "votes on", "votes off", "votes clear all",
+    # hearts and comments
+    "hearts", "hearts clear all", "comments", "comments N", "comments on", "comments off", "comments del N",
+    "comments clear all",
+    # logo and covers
+    "cover", "cover send on", "cover send off", "cover logo name", "cover default none",
+    "cover fx logo lkd", "cover fx logo neon", "cover fx logo dots", "cover fx logo lcd", "cover fx logo scan",
+    "cover fx logo ansi", "cover fx logo original",
+    "cover fx track lkd", "cover fx track neon", "cover fx track dots", "cover fx track lcd", "cover fx track scan",
+    "cover fx track ansi", "cover fx track original",
     # NomadNet page
     "page", "page on", "page off", "page name TEXT", "page name default", "page text TEXT", "page text clear",
     "page colors NAME", "page stats on", "page stats off", "page top on", "page top off", "page chat on",
@@ -133,10 +154,12 @@ def ensure_stamp(identity):
     t = time.time()
     try:
         if sys.platform in ("win32", "darwin"):
-            flags = 0x00004000 | 0x08000000 if sys.platform == "win32" else 0  # below normal priority, no console
-            out = subprocess.run([sys.executable, os.path.abspath(__file__), "--stamp", material.hex(), str(value)],
-                                 capture_output=True, text=True, creationflags=flags, timeout=3600).stdout.split()
-            stamp, got = bytes.fromhex(out[-2]), float(out[-1])
+            import radio_client
+            radio_client.stamp_in_child(dh, material, value)  # the same one RNS may be waiting for
+            if not load_ready(identity):
+                raise RuntimeError("stamp child gave no stamp")
+            RNS.log(f"Announce stamp ready in {time.time() - t:.0f} s", RNS.LOG_NOTICE)
+            return True
         else:
             stamp, got = generate_stamp(material, stamp_cost=value, expand_rounds=0, size=RNS.Identity.STAMPLENGTH)
             if stamp is None:
@@ -379,8 +402,8 @@ class Commands:
             RNS.log(f"Bad LXMF message: {e}", RNS.LOG_DEBUG)
 
 
-if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--stamp":
-    # child of ensure_stamp(): the stamp work, away from the GUI process
+def stamp_child(material_hex, value):
+    """Child of ensure_stamp() and of the station: the stamp work, away from the GUI process; prints stamp and value."""
     import multiprocessing
     import psutil
     from RNS.Stamps import generate_stamp
@@ -393,6 +416,10 @@ if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--stamp":
             p.kill()
         os._exit(1)
     threading.Thread(target=_orphan_watch, args=(os.getppid(),), daemon=True).start()
-    s, v = generate_stamp(bytes.fromhex(sys.argv[2]), stamp_cost=float(sys.argv[3]), expand_rounds=0,
+    s, v = generate_stamp(bytes.fromhex(material_hex), stamp_cost=float(value), expand_rounds=0,
                           size=RNS.Identity.STAMPLENGTH)
-    print(s.hex(), v)
+    print(s.hex(), v, flush=True)
+
+
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--stamp":
+    stamp_child(sys.argv[2], sys.argv[3])

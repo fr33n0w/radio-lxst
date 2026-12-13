@@ -206,6 +206,8 @@ class StationChat:
 
     # lines for the tab
     def add(self, kind, nick, text):
+        from radio_client import plain  # from the hub: one line each, no control or direction characters
+        nick, text = plain(nick, 32), plain(text, 1000)
         self.seq += 1
         self.lines.append((self.seq, time.time(), kind, nick, text))
 
@@ -536,7 +538,7 @@ class StationChat:
             if isinstance(body, dict):
                 limits = body.get(B_WELCOME_LIMITS)
                 if isinstance(limits, dict) and isinstance(limits.get(L_MAX_MSG), int):
-                    self.max_msg = limits[L_MAX_MSG]
+                    self.max_msg = max(64, min(4096, limits[L_MAX_MSG]))
                 if isinstance(body.get(B_WELCOME_HUB), str):
                     self.hub_name = body[B_WELCOME_HUB][:48]
             self.hub_src = src

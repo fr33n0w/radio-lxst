@@ -1,5 +1,7 @@
 """Master out: low/high cut + EQ, mono bass + width, leveler (AGC), de-esser, compressor (1 or 3 bands), saturator.
 Runs on air before volume and limiter."""
+import json
+import os
 import threading
 import time
 from collections import deque
@@ -188,8 +190,129 @@ CHAIN_PRESETS = dict((
 
 def preset_settings(name):
     """All the master_* settings of a chain preset (Master DSP turned on), None if unknown."""
-    p = CHAIN_PRESETS.get(name)
+    p = all_presets().get(name)
     return None if p is None else dict(p[1], master_on=True, master_preset=name)
+
+
+# --- the user's presets: exported, imported, shared as text
+PRESET_FILE_TAG = "radio_lxst_master"
+USER_FILE = "master_presets.json"
+USER_PRESETS = {}  # name -> (desc, settings), from storage/master_presets.json
+NAME_MAX, DESC_MAX = 24, 80
+RANGES = {"master_agc_target": (-24, -8), "master_agc_range": (1, 18), "master_mono_hz": MONO_HZ,
+          "master_deess_thr": (-50, -10), "master_sat_drive": (0, 100), "master_width": (0, 200),
+          "master_comp_thr": (-48, 0), "master_comp_ratio": (1, 20), "master_comp_makeup": (-6, 18),
+          "master_comp_attack": (0.5, 200), "master_comp_release": (10, 2000),
+          "master_eq_gains": (-EQ_RANGE, EQ_RANGE), "master_mb_thr": (-48, 0), "master_mb_ratio": (1, 20),
+          "master_mb_gain": (-6, 18)}
+CHOICES = {"master_eq": EQ_PRESETS, "master_comp": COMP_PRESETS, "master_mb": MB_PRESETS, "master_agc_speed": AGC_SPEEDS}
+
+
+def all_presets():
+    return dict(CHAIN_PRESETS, **USER_PRESETS)
+
+
+def clean_settings(src):
+    """(settings, notes): the chain from an imported preset, every value checked; what is missing or wrong = off/default."""
+    out, notes = dict(_OFF), []
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    for key, val in (src or {}).items():
+        ref = _OFF.get(key)
+        if ref is None:
+            if key not in ("master_on", "master_preset"):
+                notes.append(f"{str(key)[:30]} unknown, left out")
+            continue
+        lo, hi = RANGES.get(key, (None, None))
+        if isinstance(ref, bool):
+            ok = isinstance(val, bool)
+        elif isinstance(ref, list):
+            ok = isinstance(val, list) and len(val) == len(ref) and all(num(x) for x in val)
+            if ok:
+                val = [float(max(lo, min(hi, x))) for x in val]
+        elif num(ref):
+            ok = num(val)
+            if ok and key == "master_comp_bands":
+                val = 3 if int(val) == 3 else 1
+            elif ok and lo is not None:
+                val = max(lo, min(hi, val))
+            if ok and isinstance(ref, int):
+                val = int(round(val))
+            elif ok:
+                val = float(val)
+        else:
+            ok = isinstance(val, str) and (val in CHOICES.get(key, ()) or (val == "Custom" and key != "master_agc_speed"))
+        if ok:
+            out[key] = val
+        else:
+            notes.append(f"{key} wrong, default used")
+    return out, notes
+
+
+def preset_text(name, desc, settings):
+    """An exported preset as text: the file Export writes, the text Copy puts on the clipboard."""
+    chain = {k: settings[k] for k in _OFF if k in settings}
+    return json.dumps({PRESET_FILE_TAG: 1, "name": str(name)[:NAME_MAX], "desc": str(desc)[:DESC_MAX],
+                       "master": chain}, indent=1)
+
+
+def read_preset_text(text):
+    """(name, desc, settings, notes) from an exported preset; ValueError says what is wrong."""
+    if len(text or "") > 100_000:
+        raise ValueError("too big for a master preset")
+    try:
+        d = json.loads(text or "")
+    except ValueError:
+        raise ValueError("not a master preset (not JSON)")
+    if not isinstance(d, dict) or PRESET_FILE_TAG not in d or not isinstance(d.get("master"), dict):
+        raise ValueError("not a radio-lxst master preset")
+    name = " ".join(str(d.get("name") or "").split())[:NAME_MAX] or "Imported"
+    settings, notes = clean_settings(d["master"])
+    return name, " ".join(str(d.get("desc") or "").split())[:DESC_MAX], settings, notes
+
+
+def free_name(name):
+    """A built-in name is never replaced: "Light" -> "Light (2)"."""
+    if name not in CHAIN_PRESETS:
+        return name
+    n = 2
+    while f"{name[:NAME_MAX - 5]} ({n})" in CHAIN_PRESETS:
+        n += 1
+    return f"{name[:NAME_MAX - 5]} ({n})"
+
+
+def load_user_presets(storage):
+    USER_PRESETS.clear()
+    try:
+        with open(os.path.join(storage, USER_FILE), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return USER_PRESETS
+    for name, p in (d if isinstance(d, dict) else {}).items():
+        if isinstance(p, dict) and isinstance(name, str) and name and name not in CHAIN_PRESETS:
+            USER_PRESETS[name[:NAME_MAX]] = (str(p.get("desc") or "")[:DESC_MAX], clean_settings(p.get("master"))[0])
+    return USER_PRESETS
+
+
+def _save_user(storage):
+    tmp = os.path.join(storage, USER_FILE + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({n: {"desc": d, "master": s} for n, (d, s) in USER_PRESETS.items()}, f, indent=1)
+    os.replace(tmp, os.path.join(storage, USER_FILE))
+
+
+def save_user_preset(storage, name, desc, settings):
+    """Kept with the built-in ones (same name = replaced); the name it got back."""
+    name = free_name(" ".join(str(name).split())[:NAME_MAX] or "Custom")
+    USER_PRESETS[name] = (str(desc)[:DESC_MAX], clean_settings(settings)[0])
+    _save_user(storage)
+    return name
+
+
+def delete_user_preset(storage, name):
+    if USER_PRESETS.pop(name, None) is None:
+        return False
+    _save_user(storage)
+    return True
 
 
 def _biquad(kind, f, gain_db=0.0, q=0.707):

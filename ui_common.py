@@ -145,7 +145,7 @@ def apply_theme(name):
             g[k] = v
 
 
-UI_SIZES = ("Auto", "100%", "125%", "150%", "175%", "200%")
+UI_SIZES = ("Auto", "70%", "80%", "90%", "100%", "125%", "150%", "175%", "200%")
 UI_SIZE = "100%"     # the app sets it from its settings before apply_style
 SCALE = 1.0          # from UI_SIZE: fonts, list rows and the display grow by it
 _SYS_SCALING = None  # Tk's own scaling at the first start (the screen's DPI), for Auto
@@ -166,7 +166,7 @@ def _set_scale(root):
             s = int(str(UI_SIZE).rstrip("%")) / 100
         except ValueError:
             s = 1.0
-    SCALE = max(1.0, min(2.0, s))
+    SCALE = max(0.7, min(2.0, s))
     # the layout is in pixels at 100%: points as on a 96 DPI screen times the UI size, or a high DPI
     # desktop (2560x1440 at 125-150%) makes the text bigger than the places drawn for it
     root.tk.call("tk", "scaling", 96 / 72 * SCALE)
@@ -198,10 +198,10 @@ def lcd_xy(ev):
 def _fit_size(root, fam, weight, width):
     """Largest pixel size (negative = pixels for Tk) whose 20 zeros are no wider than width."""
     from tkinter import font as tkfont
-    for px in range(80, 6, -1):
+    for px in range(80, 3, -1):
         if tkfont.Font(root, family=fam, size=-px, weight=weight).measure("0" * 20) <= width:
             return -px
-    return -7
+    return -4
 
 
 def _make_fonts(root):
@@ -209,7 +209,7 @@ def _make_fonts(root):
     _set_scale(root)
     for name in tkfont.names(root):  # fonts made before (Tk's own): size again with the new scaling
         try:
-            f = tkfont.nametofont(name, root)
+            f = tkfont.Font(root, name=name, exists=True)  # nametofont has no root before Python 3.10
             f.configure(size=f.cget("size"))
         except tk.TclError:
             pass
@@ -248,7 +248,12 @@ def _icon_shapes(kind):
     ("ring", cx, cy, r, width, skip_from_deg, skip_to_deg)."""
     speaker = [("poly", [(0.06, 0.36), (0.26, 0.36), (0.26, 0.64), (0.06, 0.64)]),
                ("poly", [(0.24, 0.36), (0.50, 0.12), (0.50, 0.88), (0.24, 0.64)])]
+    thumb = [("poly", [(0.06, 0.44), (0.24, 0.44), (0.24, 0.94), (0.06, 0.94)]),  # cuff
+             ("poly", [(0.30, 0.44), (0.84, 0.44), (0.94, 0.56), (0.86, 0.94), (0.30, 0.94)]),  # hand
+             ("poly", [(0.32, 0.46), (0.46, 0.08), (0.60, 0.10), (0.62, 0.46)])]  # thumb
     return {
+        "like": thumb,
+        "dislike": [(s[0], [(x, 1.0 - y) for x, y in s[1]]) for s in thumb],
         "play": [("poly", [(0.20, 0.10), (0.88, 0.50), (0.20, 0.90)])],
         "stop": [("poly", [(0.16, 0.16), (0.84, 0.16), (0.84, 0.84), (0.16, 0.84)])],
         "next": [("poly", [(0.04, 0.16), (0.42, 0.50), (0.04, 0.84)]),
@@ -258,10 +263,18 @@ def _icon_shapes(kind):
                    ("line", [(0.04, 0.74), (0.26, 0.74), (0.60, 0.26), (0.78, 0.26)], 0.10),
                    ("poly", [(0.72, 0.08), (0.97, 0.26), (0.72, 0.44)]),
                    ("poly", [(0.72, 0.56), (0.97, 0.74), (0.72, 0.92)])],
+        # radar: a ring, the sweep and the centre
+        "scan": [("ring", 0.50, 0.50, 0.38, 0.10, -1, -1), ("line", [(0.50, 0.50), (0.80, 0.22)], 0.10),
+                 ("ring", 0.50, 0.50, 0.08, 0.16, -1, -1)],
         "mute": speaker + [("ring", 0.50, 0.50, 0.20, 0.09, 50, 310), ("ring", 0.50, 0.50, 0.38, 0.09, 50, 310)],
         "unmute": speaker + [("line", [(0.62, 0.32), (0.94, 0.68)], 0.10), ("line", [(0.62, 0.68), (0.94, 0.32)], 0.10)],
         "restart": [("ring", 0.48, 0.54, 0.34, 0.11, 15, 85),
                     ("poly", [(0.44, 0.04), (0.74, 0.20), (0.44, 0.38)])],
+        # a ring of width 2r is a disc (no gap: skip angles never met)
+        "heart": [("ring", 0.30, 0.36, 0.12, 0.24, -1, -1), ("ring", 0.70, 0.36, 0.12, 0.24, -1, -1),
+                  ("poly", [(0.075, 0.44), (0.925, 0.44), (0.50, 0.90)])],
+        "comment": [("poly", [(0.06, 0.14), (0.94, 0.14), (0.94, 0.66), (0.06, 0.66)]),
+                    ("poly", [(0.22, 0.62), (0.50, 0.62), (0.20, 0.92)])],
     }[kind]
 
 
@@ -306,7 +319,7 @@ def button_icon(kind, colour, px=None):
             f = ttk.Style().lookup("TButton", "font") or UI_FONT
             px = tkfont.nametofont(f).metrics("linespace") if isinstance(f, str) and f in tkfont.names() \
                 else tkfont.Font(font=f).metrics("linespace")
-            px = max(12, min(26, round(px * 0.95)))
+            px = max(8, min(26, round(px * 0.95)))
         except Exception:
             px = 14
     if len(colour) == 7 and colour.startswith("#"):
@@ -966,6 +979,37 @@ def tree_box(parent, **kw):
     return box, tree
 
 
+def scroll_box(parent, padding=0):
+    """(outer, inner, canvas, scrollbar): inner scrolls up and down when taller than the room,
+    scrollbar only then, mouse wheel too."""
+    outer = ttk.Frame(parent)
+    canvas = tk.Canvas(outer, bg=PANEL, highlightthickness=0)
+    sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+    inner = ttk.Frame(canvas, padding=padding)
+    win = canvas.create_window(0, 0, window=inner, anchor="nw")
+
+    def set_(lo, hi):
+        sb.set(lo, hi)
+        need = float(lo) > 0 or float(hi) < 1
+        if need and not sb.winfo_ismapped():
+            sb.pack(side="right", fill="y", before=canvas)
+        elif not need and sb.winfo_ismapped():
+            sb.pack_forget()
+    canvas.configure(yscrollcommand=set_)
+    inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=(0, 0, e.width, e.height)))
+    canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+    def wheel(e):
+        if not sb.winfo_ismapped() or isinstance(e.widget, (tk.Text, tk.Listbox, ttk.Treeview)):
+            return  # boxes with their own scrolling keep the wheel
+        canvas.yview_scroll(-1 if (getattr(e, "delta", 0) > 0 or e.num == 4) else 1, "units")
+    outer.bind("<Enter>", lambda e: (outer.bind_all("<MouseWheel>", wheel), outer.bind_all("<Button-4>", wheel),
+                                     outer.bind_all("<Button-5>", wheel)))
+    outer.bind("<Leave>", lambda e: (outer.unbind_all("<MouseWheel>"), outer.unbind_all("<Button-4>"),
+                                     outer.unbind_all("<Button-5>")))
+    canvas.pack(side="left", fill="both", expand=True)
+    return outer, inner, canvas, sb
+
+
 def auto_scrollbars(box, tree):
     """Scrollbars in box (the tree's parent) that show only when needed; pack the tree after this."""
     sy = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
@@ -1412,9 +1456,11 @@ BAR_STYLES = {"On Air Red": "leds", "Amber": "leds", "Sepia": "leds",
               "XMAS": "candy"}
 FX_STYLES = {"Matrix": "rain", "Synthwave": "grid", "Cyberpunk": "glitch", "On Air Red": "lamp", "Ocean": "bubbles"}
 BAR_CHOICES = ("classic", "leds", "pixel", "neon", "chars", "wave", "candy",
-               "dots", "slider", "gradient", "steps", "ecg", "ascii", "tape")
+               "dots", "slider", "gradient", "steps", "ecg", "ascii", "tape",
+               "vu", "fire", "sine", "dash", "blocks", "comet")
 FX_CHOICES = ("none", "rain", "grid", "glitch", "lamp", "bubbles",
-              "stars", "scanlines", "fireflies", "aurora", "notes", "vinyl", "drops")
+              "stars", "scanlines", "fireflies", "aurora", "notes", "vinyl", "drops",
+              "confetti", "radiowaves", "lightning", "eq", "dust", "blizzard", "radar", "sparkles")
 
 
 def _gaps(c, x0, x1, y0, y1, step):
@@ -1646,6 +1692,116 @@ def _bar_tape(c, bx0, bx1, y, f, col, edge, live):
             c.create_line(cx, y, cx + 2.5 * math.cos(ang), y + 2.5 * math.sin(ang), fill=col)
 
 
+def _bar_vu(c, bx0, bx1, y, f, col, edge, live):
+    """Hardware meter: segments in zones, the last ones amber and red."""
+    H = BAR_HALF
+    step = 6
+    n = max(1, int((bx1 - bx0) // step))
+    k = int(round(f * n)) if live else 0
+    off = mix_color(LCD_BG, edge, 0.45)
+    for i in range(n):
+        x = bx0 + i * step
+        z = i / n
+        lit = col if z < 0.75 else AMBER if z < 0.92 else RED
+        c.create_rectangle(x, y - H, x + step - 2, y + H, outline="", fill=lit if i < k else off)
+
+
+def _bar_fire(c, bx0, bx1, y, f, col, edge, live):
+    """Flames licking up from the played part, their tips flickering."""
+    H = BAR_HALF
+    import math
+    import time
+    c.create_line(bx0, y + H, bx1, y + H, fill=edge)
+    if not live or f <= 0:
+        return
+    fx = bx0 + (bx1 - bx0) * f
+    t = time.monotonic() * 9
+    c.create_rectangle(bx0, y + 1, fx, y + H, outline="", fill=mix_color(RED, AMBER, 0.3))
+    x = bx0
+    while x < fx:
+        hh = H + 1 + 3.5 * (0.5 + 0.5 * math.sin(x * 0.9 + t)) * (0.6 + 0.4 * math.sin(x * 0.37 - t * 0.7))
+        c.create_polygon(x, y + 1, min(fx, x + 5), y + 1, min(fx, x + 2.5), y + 1 - hh, outline="",
+                         fill=AMBER if int(x) % 3 else mix_color(AMBER, "#ffffff", 0.45))
+        x += 5
+    c.create_oval(fx - 3, y - 2, fx + 3, y + 4, outline="", fill=mix_color(AMBER, "#ffffff", 0.6))
+
+
+def _bar_sine(c, bx0, bx1, y, f, col, edge, live):
+    """Oscilloscope: a sine trace up to the position, flat after it."""
+    H = BAR_HALF
+    import math
+    import time
+    fx = bx0 + (bx1 - bx0) * (f if live else 0)
+    c.create_line(fx, y, bx1, y, fill=mix_color(LCD_BG, edge, 0.7))
+    if not live or f <= 0:
+        return
+    t = time.monotonic() * 5
+    pts = []
+    x = bx0
+    while x < fx:
+        pts += [x, y + (H - 1) * math.sin(x / 5 - t)]
+        x += 2
+    pts += [fx, y + (H - 1) * math.sin(fx / 5 - t)]
+    if len(pts) >= 4:
+        c.create_line(*pts, fill=col, width=1.5 * SCALE)
+    c.create_oval(fx - 2, y - 2, fx + 2, y + 2, outline="", fill=mix_color(col, "#ffffff", 0.6))
+
+
+def _bar_dash(c, bx0, bx1, y, f, col, edge, live):
+    """Marching dashes along the played part, a still dotted rail after it."""
+    H = BAR_HALF
+    import time
+    c.create_rectangle(bx0, y - H, bx1, y + H, outline=edge)
+    if not live or f <= 0:
+        return
+    fx = bx0 + (bx1 - bx0) * f
+    off = (time.monotonic() * 16) % 10
+    x = bx0 + 2 - 10 + off
+    while x < fx - 2:
+        a, b = max(bx0 + 2, x), min(fx - 2, x + 6)
+        if b > a:
+            c.create_rectangle(a, y - H + 2, b, y + H - 2, outline="", fill=col)
+        x += 10
+    c.create_line(fx, y - H, fx, y + H + 1, fill=mix_color(col, "#ffffff", 0.6), width=2 * SCALE)
+
+
+def _bar_blocks(c, bx0, bx1, y, f, col, edge, live):
+    """Character cells, the head one filled in eighths: smooth at the head, shaded cells after it."""
+    H = BAR_HALF
+    cw = max(5, int(text_w(LCD_SMALL, "0")))
+    n = max(1, int((bx1 - bx0) // cw))
+    k8 = int(f * n * 8) if live else 0
+    full, part = divmod(k8, 8)
+    if full < n:
+        c.create_rectangle(bx0 + full * cw, y - H, bx0 + n * cw - 1, y + H, outline="",
+                           fill=mix_color(LCD_BG, edge, 0.5), stipple="gray25")
+    if full:
+        c.create_rectangle(bx0, y - H, bx0 + full * cw - 1, y + H, outline="", fill=col)
+        _gaps(c, bx0, bx0 + full * cw, y - H, y + H, cw)
+    if part and full < n:
+        x = bx0 + full * cw
+        c.create_rectangle(x, y - H, x + (cw - 1) * part / 8, y + H, outline="", fill=col)
+
+
+def _bar_comet(c, bx0, bx1, y, f, col, edge, live):
+    """A comet at the position, its tail of dots fading behind it."""
+    import math
+    import time
+    c.create_line(bx0, y, bx1, y, fill=mix_color(LCD_BG, edge, 0.5), dash=(1, 4))
+    if not live or f <= 0:
+        return
+    fx = bx0 + (bx1 - bx0) * f
+    t = time.monotonic() * 6
+    for i in range(1, 16):
+        x = fx - i * 6
+        if x < bx0:
+            break
+        r = max(0.8, 3.2 - i * 0.18)
+        yy = y + 1.5 * math.sin(i * 0.8 + t)
+        c.create_oval(x - r, yy - r, x + r, yy + r, outline="", fill=mix_color(LCD_BG, col, max(0.1, 1 - i / 16)))
+    c.create_oval(fx - 4, y - 4, fx + 4, y + 4, outline="", fill=mix_color(col, "#ffffff", 0.7))
+
+
 _FLAKES = []
 
 
@@ -1853,6 +2009,145 @@ def _fx_drops(c, w, h, on):
         c.create_line(x, y, x - 2, y + 7, fill=col)
 
 
+_CONFETTI = ("#ff3b30", "#ffb020", "#34c759", "#8be3ff", "#b48cff", "#ff6bd6")
+
+
+def _fx_confetti(c, w, h, on):
+    """Party: small paper bits falling and turning, only while it plays."""
+    import math
+    import time
+    if not on:
+        return
+    t = time.monotonic()
+    for i, (px, py, speed, ph) in enumerate(_particles("confetti", 26, 61, lambda r: (
+            r.random(), r.random(), r.uniform(12, 28), r.random() * 6.3))):
+        y = (py * (h + 10) + speed * t) % (h + 10) - 5
+        x = (px * w + math.sin(t * 1.1 + ph) * 8) % w
+        s = 2.5 * abs(math.sin(t * 3 + ph))  # turning: wide, then edge on
+        c.create_rectangle(x - s, y - 1.5, x + s + 0.5, y + 1.5, outline="",
+                           fill=mix_color(LCD_BG, _CONFETTI[i % len(_CONFETTI)], 0.45))
+
+
+def _fx_radiowaves(c, w, h, on):
+    """Waves going out from the ON AIR badge while on air."""
+    import time
+    if not on:
+        return
+    bx0, bx1 = badge_box(c, w)
+    cx, cy = (bx0 + bx1) / 2, 18
+    t = time.monotonic() * 0.45
+    for k in range(4):
+        p = (t + k / 4) % 1
+        r = 16 + p * 110
+        c.create_oval(cx - r, cy - r * 0.8, cx + r, cy + r * 0.8, outline=mix_color(LCD_BG, LCD, 0.28 * (1 - p)))
+
+
+def _fx_lightning(c, w, h, on):
+    """Storm: now and then a bolt and a flash."""
+    import random
+    import time
+    t = time.monotonic()
+    n = int(t * 4)
+    rnd = random.Random(n // 3)
+    if rnd.random() > 0.04 or n % 3 == 2:  # a strike lasts two refresh slots out of three
+        return
+    c.create_rectangle(0, 0, w, h, outline="", fill=mix_color(LCD_BG, "#ffffff", 0.05))
+    x, y = rnd.uniform(w * 0.1, w * 0.9), 0
+    pts = [x, y]
+    while y < h * 0.8:
+        x += rnd.uniform(-14, 14)
+        y += rnd.uniform(8, 18)
+        pts += [x, y]
+    c.create_line(*pts, fill=mix_color(LCD_BG, "#e8f0ff", 0.5), width=2 * SCALE)
+    c.create_line(*pts, fill=mix_color(LCD_BG, "#ffffff", 0.8))
+
+
+def _fx_eq(c, w, h, on):
+    """Graphic equaliser bars bouncing low behind the text, only while it plays."""
+    import math
+    import time
+    if not on:
+        return
+    t = time.monotonic()
+    base = BAND_Y if h > BAND_Y + 20 else h
+    n = 24
+    bw = w / n
+    for i in range(n):
+        v = 0.5 + 0.25 * math.sin(t * (2.1 + i * 0.37) + i) + 0.25 * math.sin(t * 3.3 - i * 0.9)
+        top = base - 4 - v * base * 0.45
+        c.create_rectangle(i * bw + 2, top, (i + 1) * bw - 2, base - 2, outline="",
+                           fill=mix_color(LCD_BG, LCD, 0.07 + 0.05 * v))
+
+
+def _fx_dust(c, w, h, on):
+    """Specks of dust floating in a light beam."""
+    import math
+    import time
+    t = time.monotonic()
+    for px, py, sp, ph in _particles("dust", 34, 71, lambda r: (
+            r.random(), r.random(), r.uniform(2, 6), r.random() * 6.3)):
+        x = (px * w + sp * t + math.sin(t * 0.4 + ph) * 10) % w
+        y = (py * h - sp * t * 0.5 + math.cos(t * 0.3 + ph) * 6) % h
+        k = 0.2 + 0.3 * (0.5 + 0.5 * math.sin(t + ph))
+        c.create_rectangle(x, y, x + 2, y + 2, outline="", fill=mix_color(LCD_BG, AMBER, k))
+
+
+def _fx_blizzard(c, w, h, on):
+    """Snow driven by the wind, fast and slanted."""
+    import time
+    t = time.monotonic()
+    for px, py, speed, size in _particles("blizzard", 44, 81, lambda r: (
+            r.random(), r.random(), r.uniform(40, 90), r.choice((1, 1, 2, 2, 3)))):
+        y = (py * (h + 10) + speed * t) % (h + 10) - 5
+        x = (px * (w + 60) + speed * t * 1.6) % (w + 60) - 30
+        c.create_oval(x, y, x + size, y + size, outline="", fill=mix_color(LCD_BG, "#e8f4ff", 0.25 + 0.12 * size))
+
+
+def _fx_radar(c, w, h, on):
+    """A radar scope: the sweep turns, blips glow when it passes and fade."""
+    import math
+    import time
+    cx, cy = w * 0.62, h * 0.42
+    r = min(h * 0.38, 60)
+    ring = mix_color(LCD_BG, LCD, 0.12)
+    for k in (1.0, 0.66, 0.33):
+        c.create_oval(cx - r * k, cy - r * k, cx + r * k, cy + r * k, outline=ring)
+    c.create_line(cx - r, cy, cx + r, cy, fill=ring)
+    c.create_line(cx, cy - r, cx, cy + r, fill=ring)
+    a = (time.monotonic() * 1.6) % (2 * math.pi)
+    for k in range(6):  # the sweep with its fading trail
+        b = a - k * 0.09
+        c.create_line(cx, cy, cx + r * math.cos(b), cy - r * math.sin(b),
+                      fill=mix_color(LCD_BG, LCD, 0.35 * (1 - k / 6)))
+    for ang, dist in _particles("radar", 6, 91, lambda rr: (rr.random() * 2 * math.pi, rr.uniform(0.25, 0.9))):
+        since = (a - ang) % (2 * math.pi)
+        k = max(0.0, 1 - since / 3.5)
+        if k > 0.03:
+            x, y = cx + r * dist * math.cos(ang), cy - r * dist * math.sin(ang)
+            c.create_oval(x - 2, y - 2, x + 2, y + 2, outline="", fill=mix_color(LCD_BG, LCD, 0.6 * k))
+
+
+def _fx_sparkles(c, w, h, on):
+    """Four-point sparkles popping up here and there and fading."""
+    import math
+    import time
+    t = time.monotonic()
+    for px, py, sp, ph in _particles("sparkles", 16, 101, lambda r: (
+            r.random(), r.random(), r.uniform(0.5, 1.1), r.random())):
+        p = (t * sp + ph) % 1
+        k = math.sin(p * math.pi) ** 3
+        if k < 0.05:
+            continue
+        cyc = int(t * sp + ph)  # a new place at each life
+        x = ((px + cyc * 0.618) % 1) * w
+        y = ((py + cyc * 0.382) % 1) * h
+        r = 1.5 + 4 * k
+        col = mix_color(LCD_BG, mix_color(LCD, "#ffffff", 0.5), 0.55 * k)
+        c.create_line(x - r, y, x + r, y, fill=col)
+        c.create_line(x, y - r, x, y + r, fill=col)
+        c.create_oval(x - 1, y - 1, x + 1, y + 1, outline="", fill=col)
+
+
 def draw_snow(c, w, h):
     """XMAS: flakes falling slowly behind the display text; worked out from the clock, nothing to keep."""
     if not SNOW or not EFFECTS:
@@ -1957,6 +2252,46 @@ def copy_text(root, text):
     root.clipboard_clear()
     root.clipboard_append(text)
     root.update_idletasks()
+
+
+def view_menu(parent, items):
+    """View button with a box of switches laid over the window (not a native menu): it stays open while
+    switching, a click on View, anywhere else or Esc closes it. items = [(label, BooleanVar, command or None)]."""
+    top = parent.winfo_toplevel()
+    btn = ttk.Button(parent, text="View ▾", width=7)
+    st = ttk.Style()
+    st.configure("View.TCheckbutton", background=PANEL, foreground=TEXT, padding=(px(8), px(3)))
+    st.map("View.TCheckbutton", background=[("active", EDGE)])
+    box = tk.Frame(top, bg=PANEL, highlightthickness=1, highlightbackground=AMBER)
+    for label, var, cmd in items:
+        ttk.Checkbutton(box, text=label, variable=var, command=cmd, style="View.TCheckbutton").pack(fill="x")
+
+    def hide(*_):
+        if box.winfo_exists() and box.winfo_ismapped():
+            box.place_forget()
+
+    def show():
+        top.update_idletasks()
+        x = btn.winfo_rootx() + btn.winfo_width() - top.winfo_rootx()
+        y = btn.winfo_rooty() + btn.winfo_height() - top.winfo_rooty() + 2
+        box.place(x=x, y=y, anchor="ne")
+        box.lift()
+
+    def outside(ev):
+        w = ev.widget
+        if not isinstance(w, tk.Misc) or not box.winfo_exists():
+            return
+        if ev.type != tk.EventType.KeyPress and (w is btn or (str(w) == str(box) or str(w).startswith(str(box) + "."))):
+            return
+        hide()
+
+    btn.configure(command=lambda: hide() if box.winfo_ismapped() else show())
+    top._view_close = outside  # one binding per window, the box of the last build
+    if not getattr(top, "_view_bound", False):
+        top.bind("<Button-1>", lambda ev: top._view_close(ev), add="+")
+        top.bind("<Escape>", lambda ev: top._view_close(ev), add="+")
+        top._view_bound = True
+    return btn
 
 
 def context_menu(root, event, items):
@@ -2131,6 +2466,14 @@ def about_tab(nb, app, current, icon=None):
     link = tk.Label(f, text=update_check.REPO_URL, bg=PANEL, fg=AMBER, font=UI_FONT, cursor="hand2")
     link.pack()
     link.bind("<Button-1>", lambda ev: webbrowser.open(update_check.REPO_URL))
+    tk.Label(f, text="Downloads (Windows, Linux, Android):", bg=PANEL, fg=DIM, font=UI_FONT).pack(pady=(10, 0))
+    alink = tk.Label(f, text=update_check.ANDROID_URL, bg=PANEL, fg=AMBER, font=UI_FONT, cursor="hand2")
+    alink.pack()
+    alink.bind("<Button-1>", lambda ev: webbrowser.open(update_check.ANDROID_URL))
+    tk.Label(f, text="radio-lxst License:", bg=PANEL, fg=DIM, font=UI_FONT).pack(pady=(10, 0))
+    llink = tk.Label(f, text=update_check.LICENSE_URL, bg=PANEL, fg=AMBER, font=UI_FONT, cursor="hand2")
+    llink.pack()
+    llink.bind("<Button-1>", lambda ev: webbrowser.open(update_check.LICENSE_URL))
     status = tk.Label(f, text="", bg=PANEL, fg=DIM, font=UI_FONT)
     status.pack(pady=(12, 0))
     res = []
@@ -2248,14 +2591,51 @@ class CommandList:
             box.icursor(spans[-1][1])
 
 
-def micron_to_text(t, page, width=88):
-    """A micron page into a Text widget: colours, bold, underline, alignment, dividers, links (a preview, not NomadNet)."""
+PAGE_FONT_TRY = ("Cascadia Mono", "DejaVu Sans Mono", "Consolas", "Noto Sans Mono", "Liberation Mono", "Menlo",
+                 "Lucida Console", "Courier New")
+_page_font = None
+
+
+def page_font(root, size=10):
+    """A monospace font that draws the box letters of NomadNet pages as wide as the others (Consolas does not
+    on every Windows): the first one found, else DejaVu Sans Mono from fonts/ loaded for this process only."""
+    global _page_font
+    if _page_font:
+        return (_page_font, size)
+    import os
+    import tkinter.font as tkfont
+
+    def good(fam):
+        if fam not in tkfont.families(root):
+            return False
+        f = tkfont.Font(root=root, family=fam, size=size)
+        return f.actual("family") == fam and len({f.measure(c) for c in "a ┳━┃┣─█▀▄"}) == 1
+    pick = next((f for f in PAGE_FONT_TRY if good(f)), None)
+    if pick is None and os.name == "nt":
+        try:
+            import ctypes
+            path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "DejaVuSansMono.ttf")
+            if os.path.exists(path) and ctypes.windll.gdi32.AddFontResourceExW(path, 0x10, 0):  # FR_PRIVATE
+                root.tk.call("font", "families")  # Tk reads the list again
+                pick = "DejaVu Sans Mono" if good("DejaVu Sans Mono") else None
+        except Exception:
+            pick = None
+    _page_font = pick or ("Consolas" if os.name == "nt" else "DejaVu Sans Mono")
+    return (_page_font, size)
+
+
+def micron_to_text(t, page, width=88, on_link=None):
+    """A micron page into a Text widget: colours, bold, underline, alignment, dividers, links (a preview, not NomadNet).
+    on_link(url): links clickable. The page may come from others: bad colours are skipped, styles are capped."""
     import tkinter.font as tkfont
     base = tkfont.Font(font=t.cget("font"))
     tags = {}
+    links = []
 
     def tag(fg, bg, bold, under, align):
         key = (fg, bg, bold, under, align)
+        if key not in tags and len(tags) >= 300:
+            key = (fg, None, False, False, align) if (fg, None, False, False, align) in tags else next(iter(tags))
         if key not in tags:
             name = f"m{len(tags)}"
             f = base.copy()
@@ -2271,7 +2651,9 @@ def micron_to_text(t, page, width=88):
         return tags[key]
 
     def col(h):
-        return "#" + "".join(c * 2 for c in h) if len(h) == 3 else "#" + h
+        if len(h) != 3 or any(c not in "0123456789abcdefABCDEF" for c in h):
+            return None
+        return "#" + "".join(c * 2 for c in h)
 
     st = {"fg": None, "bg": None, "bold": False, "under": False, "align": "l"}
     literal = False
@@ -2333,9 +2715,15 @@ def micron_to_text(t, page, width=88):
                 elif n == "[":
                     end = line.find("]", i)
                     end = len(line) if end < 0 else end
-                    label = line[i + 2:end].split("`")[0] or line[i + 2:end]
+                    parts = line[i + 2:end].split("`")
+                    url = parts[1] if len(parts) > 1 else parts[0]
+                    label = parts[0] or url
+                    n = None
+                    if on_link and len(links) < 500:
+                        links.append(url)
+                        n = len(links) - 1
                     for ch in label:
-                        out.append((ch, dict(st, fg="#6cb6ff", under=True)))
+                        out.append((ch, dict(st, fg="#6cb6ff", under=True, link=n)))
                     i = end + 1
                 elif n == "<":
                     end = line.find(">", i)
@@ -2352,9 +2740,22 @@ def micron_to_text(t, page, width=88):
         # a plain zero-width first character: Tk paints a centred line's left margin with the first tag's background
         if any(s["bg"] for _, s in out[:1]):
             t.insert("end", "\u200b", tag(None, None, False, False, st["align"]))
-        for ch, s in out:
-            t.insert("end", ch, tag(s["fg"], s["bg"], s["bold"] or False, s["under"], st["align"]))
+        run, key = [], None  # characters of the same look inserted together
+        for ch, s in out + [("", None)]:
+            k = None if s is None else (s["fg"], s["bg"], s["bold"] or False, s["under"], s.get("link"))
+            if run and k != key:
+                names = (tag(*key[:4], st["align"]),) + ((f"lnk{key[4]}", "lnk") if key[4] is not None else ())
+                t.insert("end", "".join(run), names)
+                run = []
+            run.append(ch)
+            key = k
         t.insert("end", "\n", tag(None, None, False, False, st["align"]))
+    if on_link and links:
+        t.tag_configure("lnk")
+        t.tag_bind("lnk", "<Enter>", lambda e: t.configure(cursor="hand2"))
+        t.tag_bind("lnk", "<Leave>", lambda e: t.configure(cursor=""))
+        for n, url in enumerate(links):
+            t.tag_bind(f"lnk{n}", "<Button-1>", lambda e, u=url: on_link(u))
 
 
 # ---- custom themes: colours, bar and effect taken from different themes, saved in custom_themes.json ----
@@ -2444,7 +2845,23 @@ def load_custom_themes():
 def theme_names():
     """For the theme menus: built-in themes then the custom ones, read again (another window may have saved)."""
     load_custom_themes()
-    return list(THEMES)
+    return [n for n in THEMES if n != PREVIEW_THEME]
+
+
+PREVIEW_THEME = "(editing)"  # the theme editor's colours on the windows, until Save or Close
+
+
+def preview_theme(parts):
+    """The editor's theme as PREVIEW_THEME: used like any theme, never saved nor in the menus."""
+    p = _clean_parts(parts)
+    t = {k: p[k] for k in COLOR_KEYS}
+    if p["UI"]:
+        t["UI"] = tuple(p["UI"])
+    if p["MONO"]:
+        t["MONO"] = tuple(p["MONO"])
+    t["BOLD"], t["SNOW"] = p["BOLD"], p["SNOW"]
+    THEMES[PREVIEW_THEME], BAR_STYLES[PREVIEW_THEME], FX_STYLES[PREVIEW_THEME] = t, p["BAR"], p["FX"]
+    return PREVIEW_THEME
 
 
 def _save_custom_file():
@@ -2476,11 +2893,19 @@ def _hsv(h, s, v):
     return "#" + "".join(f"{round(x * 255):02x}" for x in colorsys.hsv_to_rgb(h % 1.0, s, v))
 
 
-def random_palette(rnd):
-    """A new readable palette: dark or light, one hue for the window, another for the display."""
+def random_palette(rnd, family=None):
+    """A new readable palette: black, dark or light (family, else at random), one hue for the window, another
+    for the display."""
     h, a = rnd.random(), rnd.random()
     acc = lambda dh, s, v: _hsv(a + dh, s, v)  # noqa: E731
-    if rnd.random() < 0.75:  # dark
+    kind = rnd.random() if family is None else {"black": 0.0, "dark": 0.5, "light": 1.0}[family]
+    if kind < 0.25:  # black (OLED): window and display pure black, bright text
+        return dict(BG="#000000", PANEL=_hsv(h, 0.35, 0.07), EDGE=_hsv(h, 0.35, 0.24),
+                    TEXT=_hsv(h, 0.06, 0.95), DIM=_hsv(h, 0.15, 0.62), LCD_BG="#000000",
+                    LCD=acc(0, 0.80, 1.0), LCD_DIM=acc(0, 0.80, 0.45), RED=_hsv(0.98, 0.70, 1.0),
+                    AMBER=_hsv(0.11, 0.62, 1.0), CYAN=acc(0.5, 0.45, 1.0), VIOLET=acc(0.25, 0.40, 1.0),
+                    ACTIVE=_hsv(h, 0.35, 0.30), VU_OFF=_hsv(h, 0.40, 0.10))
+    if kind < 0.75:  # dark
         return dict(BG=_hsv(h, 0.45, 0.11), PANEL=_hsv(h, 0.42, 0.15), EDGE=_hsv(h, 0.40, 0.32),
                     TEXT=_hsv(h, 0.08, 0.95), DIM=_hsv(h, 0.22, 0.66), LCD_BG=_hsv(h, 0.55, 0.05),
                     LCD=acc(0, 0.70, 1.0), LCD_DIM=acc(0, 0.70, 0.48), RED=_hsv(0.98, 0.70, 1.0),
@@ -2491,6 +2916,39 @@ def random_palette(rnd):
                 LCD=acc(0, 0.85, 0.32), LCD_DIM=acc(0, 0.30, 0.58), RED=_hsv(0.0, 0.80, 0.76),
                 AMBER=_hsv(0.09, 1.0, 0.62), CYAN=acc(0.5, 1.0, 0.52), VIOLET=acc(0.25, 0.60, 0.65),
                 ACTIVE=_hsv(h, 0.08, 0.83), VU_OFF=_hsv(h, 0.15, 0.76))
+
+
+UI_KEYS = ("BG", "PANEL", "EDGE", "LCD_BG", "ACTIVE", "VU_OFF")  # backgrounds; the other colours are texts
+# text -> (backgrounds it is read on, contrast it needs)
+_TEXT_ON = {"TEXT": (("BG", "PANEL"), 4.5), "DIM": (("BG", "PANEL"), 3.0), "LCD": (("LCD_BG",), 3.0),
+            "LCD_DIM": (("LCD_BG",), 1.35), "RED": (("LCD_BG", "BG"), 2.0), "AMBER": (("LCD_BG", "BG"), 2.0),
+            "CYAN": (("LCD_BG", "BG"), 2.0), "VIOLET": (("LCD_BG", "BG"), 2.0)}
+
+
+def fix_texts(p):
+    """Texts made readable on the backgrounds of p (only those too close are moved)."""
+    for k, (bgs, ratio) in _TEXT_ON.items():
+        for b in bgs:
+            p[k] = readable(p[k], p[b], ratio)
+    return p
+
+
+def _family(c):
+    return "light" if _lum(c) > 0.3 else "dark"
+
+
+def random_ui(p, rnd):
+    """New backgrounds, the texts kept (moved only if they cannot be read any more)."""
+    q = random_palette(rnd)
+    return fix_texts({**p, **{k: q[k] for k in UI_KEYS}})
+
+
+def random_texts(p, rnd):
+    """New texts that read well on the backgrounds kept."""
+    win = random_palette(rnd, _family(p["BG"]))
+    lcd = random_palette(rnd, _family(p["LCD_BG"]))
+    q = {**{k: lcd[k] for k in _TEXT_ON}, "TEXT": win["TEXT"], "DIM": win["DIM"]}
+    return fix_texts({**p, **q})
 
 
 THEME_FILE_TAG = "radio-lxst-theme"  # marks an exported theme file
@@ -2595,8 +3053,9 @@ def _with_parts(parts, fn):
         g.update(keep)
 
 
-def theme_editor(root, on_saved):
-    """Theme editor window. on_saved(name): the theme to use now (rebuilds the windows, this one included)."""
+def theme_editor(root, on_saved, on_preview=None):
+    """Theme editor window. on_saved(name): the theme to use now (rebuilds the windows, this one included).
+    on_preview(name): the windows redrawn with a theme not saved (the editor's, then the old one on Close)."""
     from tkinter import colorchooser
     import math
     import time
@@ -2604,22 +3063,42 @@ def theme_editor(root, on_saved):
     win = tk.Toplevel(root, bg=BG)
     win.title("Theme editor")
     win.transient(root)
-    p = theme_parts(THEME)
-    v_start = tk.StringVar(value=THEME)
-    v_colors = tk.StringVar(value=THEME)
+    win.keep_on_retheme = True  # the windows are rebuilt under it while editing
+    orig = THEME if THEME != PREVIEW_THEME else "Classic"
+    previewed = [False]
+    pjob = [None]
+
+    def changed():
+        """Every change shows on the windows, a moment after the last one."""
+        if on_preview is None or not win.winfo_exists():
+            return
+        if pjob[0]:
+            win.after_cancel(pjob[0])
+        pjob[0] = win.after(500, do_preview)
+
+    def do_preview():
+        pjob[0] = None
+        if not win.winfo_exists():
+            return
+        previewed[0] = True
+        on_preview(preview_theme(p))
+
+    p = theme_parts(orig)
+    v_start = tk.StringVar(value=orig)
+    v_colors = tk.StringVar(value=orig)
     v_bar = tk.StringVar(value=p["BAR"])
     v_fx = tk.StringVar(value=p["FX"])
-    v_fonts = tk.StringVar(value=THEME)
+    v_fonts = tk.StringVar(value=orig)
     v_snow = tk.BooleanVar(value=p["SNOW"])
     v_bold = tk.BooleanVar(value=p["BOLD"])
-    v_name = tk.StringVar(value=THEME if THEME in CUSTOM_THEMES else _next_custom_name())
+    v_name = tk.StringVar(value=orig if orig in CUSTOM_THEMES else _next_custom_name())
     v_hex = {k: tk.StringVar(value=p[k]) for k in COLOR_KEYS}
     swatch = {}
     status = tk.StringVar(value="")
 
     f = ttk.Frame(win, padding=10)
     f.pack(fill="both", expand=True)
-    names = list(THEMES)
+    names = theme_names()
 
     def combo(row, col, text, var, values, cmd, width=14):
         ttk.Label(f, text=text).grid(row=row, column=col, sticky="w", padx=(0, 6), pady=2)
@@ -2646,19 +3125,23 @@ def theme_editor(root, on_saved):
         if n in CUSTOM_THEMES:
             v_name.set(n)
         show_colors()
+        changed()
 
     def pick_colors():
         q = theme_parts(v_colors.get())
         p.update({k: q[k] for k in COLOR_KEYS})
         show_colors()
+        changed()
 
     def pick_fonts():
         q = theme_parts(v_fonts.get())
         p.update(UI=q["UI"], MONO=q["MONO"], BOLD=q["BOLD"])
         v_bold.set(q["BOLD"])
+        changed()
 
     def pick_misc():
         p.update(BAR=v_bar.get(), FX=v_fx.get(), SNOW=v_snow.get(), BOLD=v_bold.get())
+        changed()
 
     combo(0, 0, "Start from", v_start, names, pick_start)
     ttk.Label(f, text="everything from one theme, then change the parts", style="Dim.TLabel").grid(
@@ -2671,7 +3154,8 @@ def theme_editor(root, on_saved):
     chk.grid(row=3, column=1, columnspan=4, sticky="w", pady=2)
     ttk.Checkbutton(chk, text="Snow", variable=v_snow, command=pick_misc).pack(side="left")
     ttk.Checkbutton(chk, text="Bold fonts", variable=v_bold, command=pick_misc).pack(side="left", padx=12)
-    ttk.Button(chk, text="Randomize colours", command=lambda: randomize_colors()).pack(side="left", padx=(24, 0))
+    ttk.Button(chk, text="Randomize UI", command=lambda: randomize_colors(random_ui)).pack(side="left", padx=(24, 0))
+    ttk.Button(chk, text="Randomize texts", command=lambda: randomize_colors(random_texts)).pack(side="left", padx=(6, 0))
     f.columnconfigure(2, minsize=px(20))
 
     cols = ttk.Frame(f)
@@ -2681,9 +3165,10 @@ def theme_editor(root, on_saved):
         v = v_hex[k].get().strip()
         if not v.startswith("#"):
             v = "#" + v
-        if _is_color(v):
+        if _is_color(v) and v.lower() != p[k]:
             p[k] = v.lower()
             swatch[k].configure(bg=p[k])
+            changed()
         v_hex[k].set(p[k])
 
     def choose(k):
@@ -2692,6 +3177,7 @@ def theme_editor(root, on_saved):
             p[k] = c[1].lower()
             v_hex[k].set(p[k])
             swatch[k].configure(bg=p[k])
+            changed()
 
     for i, k in enumerate(COLOR_KEYS):
         r, c0 = i % 7, (i // 7) * 4
@@ -2705,7 +3191,8 @@ def theme_editor(root, on_saved):
         en.bind("<Return>", lambda e, k=k: set_hex(k))
         en.bind("<FocusOut>", lambda e, k=k: set_hex(k))
 
-    ttk.Label(f, text="Preview (fonts change after saving)", style="Dim.TLabel").grid(
+    ttk.Label(f, text="Preview: the windows show every change, Save and use keeps it, Close goes back"
+              if on_preview else "Preview (fonts change after saving)", style="Dim.TLabel").grid(
         row=5, column=0, columnspan=5, sticky="w", pady=(8, 2))
     prev = tk.Frame(f, bg=EDGE)
     prev.grid(row=6, column=0, columnspan=5, sticky="w")
@@ -2789,7 +3276,7 @@ def theme_editor(root, on_saved):
         except OSError as e:
             status.set(f"Could not save: {e}")
             return
-        close()
+        close(False)
         on_saved(name)
 
     def delete():
@@ -2802,13 +3289,17 @@ def theme_editor(root, on_saved):
         except OSError as e:
             status.set(f"Could not save: {e}")
             return
-        close()
-        on_saved("Classic" if name == THEME else THEME)
+        close(False)
+        on_saved("Classic" if name == orig else orig)
 
-    def close():
-        if job[0]:
-            win.after_cancel(job[0])
+    def close(back=True):
+        """back: the windows return to the theme they had (Close, not Save)."""
+        for j in (job[0], pjob[0]):
+            if j:
+                win.after_cancel(j)
         win.destroy()
+        if back and previewed[0]:
+            on_preview(orig)
 
     def randomize():
         import random
@@ -2821,6 +3312,7 @@ def theme_editor(root, on_saved):
             v_colors.set("(random)")
             p.update(random_palette(rnd))
             show_colors()
+            changed()
         v_fonts.set(rnd.choice(names))
         pick_fonts()
         v_bar.set(rnd.choice(BAR_CHOICES))
@@ -2828,12 +3320,13 @@ def theme_editor(root, on_saved):
         v_snow.set(rnd.random() < 0.15)
         pick_misc()
 
-    def randomize_colors():
-        """Only the colours, always made up: bar, effect and fonts stay."""
+    def randomize_colors(how):
+        """Backgrounds or texts made up (how: random_ui / random_texts): bar, effect and fonts stay."""
         import random
         v_colors.set("(random)")
-        p.update(random_palette(random.Random()))
+        p.update(how(p, random.Random()))
         show_colors()
+        changed()
 
     def load_parts(name, parts, note):
         nonlocal p
@@ -2847,6 +3340,7 @@ def theme_editor(root, on_saved):
         v_name.set(name)
         show_colors()
         status.set(note)
+        changed()
 
     def do_import():
         from tkinter import filedialog
@@ -2944,6 +3438,183 @@ def theme_editor(root, on_saved):
     win.deiconify()
     tick()
     return win
+
+
+LOGO_BOX = 96   # station logo, left of the name rows (covers.LOGO_PX)
+COVER_BOX = 64  # track cover, left of waveform and progress bar (covers.COVER_PX)
+
+
+class Pictures:
+    """Logo / cover images by hash and size for a display, the frame of now (animated ones loop)."""
+
+    def __init__(self, keep=8):
+        self.keep = keep
+        self.cache = {}  # (hash, px) -> (images, ms, total ms)
+
+    def image(self, root, h, d, px):
+        """PhotoImage to show now, px in 100% units (grown to the UI size here), None if not readable."""
+        import time as _t
+        if not h or d is None:
+            return None
+        px = max(8, int(round(px * SCALE)))
+        e = self.cache.get((h, px))
+        if e is None:
+            import covers
+            fr = covers.unpack(d)
+            if not fr:
+                return None
+            imgs = [tk.PhotoImage(master=root, data=covers.to_ppm(a, px), format="PPM") for a, _ in fr]
+            ms = [max(20, m or 1000) for _, m in fr]
+            e = self.cache[(h, px)] = (imgs, ms, sum(ms))
+            while len(self.cache) > self.keep:
+                self.cache.pop(next(iter(self.cache)))
+        imgs, ms, tot = e
+        if len(imgs) == 1:
+            return imgs[0]
+        t = (_t.monotonic() * 1000) % tot
+        for img, m in zip(imgs, ms):
+            if t < m:
+                return img
+            t -= m
+        return imgs[-1]
+
+    def draw(self, c, root, h, d, x, y, px, tag=None):
+        """The picture at x, y (100% units, top left) with a thin frame; False when there is none yet.
+        tag: canvas tag on it (a click opens the zoom window)."""
+        img = self.image(root, h, d, px)
+        tags = (tag,) if tag else ()
+        c.create_rectangle(x - 1, y - 1, x + px, y + px, outline=mix_color(LCD_DIM, LCD_BG, 0.5), tags=tags)
+        if img is None:
+            return False
+        c.create_image(x, y, image=img, anchor="nw", tags=tags)
+        bound = c.__dict__.setdefault("_pic_cursor_tags", set())
+        if tag and tag not in bound:  # once: every tag_bind leaves a Tcl command for good (the old leak)
+            bound.add(tag)
+            c.tag_bind(tag, "<Enter>", lambda e: c.configure(cursor="hand2"))
+            c.tag_bind(tag, "<Leave>", lambda e: c.configure(cursor=""))
+        return True
+
+
+def zoom_picture(root, d, title, sub="", get_hd=None):
+    """A logo / cover big in a small window: the picture now, the HD one (get_hd() -> packed or None, looked at every
+    second up to 60 s) when it comes. Animated ones keep playing; click or Esc closes it."""
+    import time as _t
+    import covers
+    side = max(240, int(min(root.winfo_screenwidth(), root.winfo_screenheight()) * 0.5))
+    win = tk.Toplevel(root, bg=BG)
+    win.title(title[:80])
+    win.resizable(False, False)
+    win.transient(root)
+    tk.Label(win, text=title[:80], bg=BG, fg=LCD, font=("TkDefaultFont", 11, "bold")).pack(padx=12, pady=(10, 0), anchor="w")
+    if sub:
+        tk.Label(win, text=sub[:80], bg=BG, fg=DIM).pack(padx=12, anchor="w")
+    cv = tk.Canvas(win, width=side, height=side, bg=LCD_BG, highlightthickness=1,
+                   highlightbackground=mix_color(LCD_DIM, LCD_BG, 0.5))
+    cv.pack(padx=12, pady=8)
+    note = tk.Label(win, text="", bg=BG, fg=DIM)
+    note.pack(padx=12, pady=(0, 8), anchor="w")
+    st = {"imgs": [], "ms": [], "tot": 1, "t0": _t.monotonic(), "hd": False}
+
+    def show(dd):
+        fr = covers.unpack(dd)
+        if not fr:
+            return False
+        st["imgs"] = [tk.PhotoImage(master=win, data=covers.to_ppm(a, side), format="PPM") for a, _ in fr]
+        st["ms"] = [max(20, m or 1000) for _, m in fr]
+        st["tot"] = sum(st["ms"])
+        return True
+
+    def frame():
+        if not win.winfo_exists():
+            return
+        imgs = st["imgs"]
+        if imgs:
+            t, img = (_t.monotonic() * 1000) % st["tot"], imgs[-1]
+            for i, m in zip(imgs, st["ms"]):
+                if t < m:
+                    img = i
+                    break
+                t -= m
+            cv.delete("all")
+            cv.create_image(0, 0, image=img, anchor="nw")
+        win.after(40 if len(imgs) > 1 else 500, frame)
+
+    def poll():
+        if not win.winfo_exists() or st["hd"]:
+            return
+        dd = None
+        try:
+            dd = get_hd()
+        except Exception:
+            pass
+        if dd is not None and show(dd):
+            st["hd"] = True
+            note.configure(text="")
+        elif _t.monotonic() - st["t0"] > 60:
+            note.configure(text="no HD version from this station")
+        else:
+            win.after(1000, poll)
+
+    show(d)
+    if get_hd:
+        note.configure(text="loading HD...")
+        poll()
+    def gone(e):
+        # the images freed here, in the Tk thread: left to the garbage collector they can be freed in any
+        # thread, and a Tk call from there hangs the program
+        if e.widget is win:
+            st["imgs"] = []
+    win.bind("<Destroy>", gone)
+    for w in (win, cv):
+        w.bind("<Button-1>", lambda e: win.destroy())
+    win.bind("<Escape>", lambda e: win.destroy())
+    frame()
+    win.update_idletasks()
+    x = root.winfo_rootx() + max(0, (root.winfo_width() - win.winfo_reqwidth()) // 2)
+    y = root.winfo_rooty() + max(0, (root.winfo_height() - win.winfo_reqheight()) // 3)
+    win.geometry(f"+{x}+{y}")
+    win.focus_set()
+    return win
+
+
+def tooltip(widget, text, delay=500):
+    """Small note under a widget while the mouse rests on it; text is a string or a function giving one."""
+    st = {"job": None, "win": None}
+
+    def hide(_=None):
+        if st["job"]:
+            widget.after_cancel(st["job"])
+            st["job"] = None
+        if st["win"] is not None:
+            st["win"].destroy()
+            st["win"] = None
+
+    def show():
+        st["job"] = None
+        t = text() if callable(text) else text
+        if not t or not widget.winfo_exists():
+            return
+        win = st["win"] = tk.Toplevel(widget)
+        win.wm_overrideredirect(True)
+        try:
+            win.wm_attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(win, text=t, bg=PANEL, fg=TEXT, font=LOG_FONT, padx=6, pady=3,
+                 highlightthickness=1, highlightbackground=AMBER).pack()
+        win.update_idletasks()
+        x = widget.winfo_rootx()
+        x = max(0, min(x, widget.winfo_screenwidth() - win.winfo_reqwidth() - 4))
+        win.wm_geometry(f"+{x}+{widget.winfo_rooty() + widget.winfo_height() + 4}")
+
+    def enter(_=None):
+        hide()
+        st["job"] = widget.after(delay, show)
+
+    widget.bind("<Enter>", enter, add="+")
+    widget.bind("<Leave>", hide, add="+")
+    widget.bind("<ButtonPress>", hide, add="+")
+    widget.bind("<Destroy>", hide, add="+")
 
 
 load_custom_themes()

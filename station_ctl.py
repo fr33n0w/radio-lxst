@@ -22,6 +22,7 @@ import master as mastering
 import station_lxmf as sl
 import station_stats
 import station_schedule as sched
+import covers
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CTL_SOCK = "ctl.sock"
@@ -30,7 +31,7 @@ LOG_KEEP = 1000
 BEAT_CHOICES = (8, 16, 32, 64, 128)
 # station settings, same keys as the GUI settings.json
 DEFAULTS = {
-    "name": "radio-lxst", "show_name": "", "hide_titles": False, "mode": "url", "url": "", "folder": "", "shuffle": False, "input_device": "",
+    "name": "radio-lxst", "show_name": "", "hide_titles": False, "send_lyrics": False, "accept_votes": True, "accept_comments": True, "send_covers": True, "logo": "", "default_cover": "", "logo_fx": "lkd", "cover_fx": "original", "mode": "url", "url": "", "folder": "", "relay_id": "", "relay_origin_name": "", "allow_relay": False, "shuffle": False, "input_device": "",
     "frame_ms": 60, "announce_on_start": True, "announce_every_min": 120,
     "identity": os.path.join(HERE, "storage", "identity"), "rnsconfig": "", "auto_start": False,
     "gain_db": 0.0, "limiter_on": True, "limiter_ceiling_db": -2.0, "monitor_device": "",
@@ -51,7 +52,7 @@ SORTS = {"name": "title", "bpm": "BPM", "len": "length", "plays": "times played"
 
 HELP = """\
 Station
-  help [SECTION]             all of it, or one section: station source folder playlist output master page chat replies
+  help [SECTION]             all of it, or one section: station source folder playlist output master lyrics page chat replies
   status                     what is on air, listeners, settings
   onair | start              go on air (on air: switch to the source set)
   stop                       go off air, listeners are cut off
@@ -82,6 +83,9 @@ Station
 Source
   source                     the source set
   source url URL | source folder PATH | source input DEVICE
+  source relay CALLID        relay of another radio-lxst station (radio_relay.py)
+  relay                      relay: the origin, its state, the relay's own
+  relays on|off              let Radio Relays put this station on air again (off by default)
   folders                    folders used before, numbered: source folder N (also remote and LXMF)
   inputs                     input devices
   switch                     put the source set on air now, listeners stay
@@ -110,6 +114,9 @@ Playlist (TRACKS = numbers from list, 3-7, 2,5,9 or part of a name)
   import PLAYLIST            add the tracks of a .m3u .m3u8 .pls .xspf .wpl .asx (skips URLs, missing, not supported)
   added                      files and folders added
   unadd N|PATH               forget an added file or folder
+  exclude                    subfolders left out of the list
+  exclude SUBFOLDER          leave a subfolder out (its name inside the folder, or its path), kept
+  include N|SUBFOLDER        take a left out subfolder back
   unplayed TRACKS            clear the played mark
   reshuffle                  shuffle the list now
   sort KEY [desc]            KEY: name bpm len plays fresh last random
@@ -147,6 +154,36 @@ Master out (before volume and limiter, live)
   master deess on|off|DB (-50..-10)   de-esser threshold (default -30)
   master sat on|off | master sat DRIVE (0..100)
   master set KEY VALUE       one setting by name, VALUE as JSON (what the remote window sends)
+  master save NAME [| DESC]  keep the chain on now as your own preset (in master presets)
+  master export NAME [| DESC]   the chain on now as one line of text, to share
+  master import TEXT|FILE    a shared preset: kept and put on air (FILE from the terminal only)
+  master delete NAME         one of your own presets
+Lyrics (of the track on air)
+  lyrics                     what the station found and where from, sent to players or not
+  lyrics show                the whole text
+  lyrics send on|off         players with Lyrics on get them from the station (not with hide on)
+  lyrics again               look it up again (after adding a .lrc or a file in storage/lyrics)
+  lyrics search [TEXT]       search LRCLIB by hand (no TEXT = the track on air), numbered
+  lyrics pick N              use result N for the track on air, kept
+Votes (likes and dislikes of the players)
+  votes                      the track on air: likes, dislikes and who voted
+  votes top | votes worst    most liked, most disliked (all time)
+  votes on|off               players can vote (default on)
+  votes clear all            forget every vote
+Hearts and comments (of the players)
+  hearts                     how many listeners gave the station a heart, the latest of them
+  hearts clear all           forget every heart
+  comments                   on|off, the latest 20 numbered (#N), on the station or on a track
+  comments N                 the latest N (at most 200)
+  comments on|off            players can give hearts and write comments (default on)
+  comments del N             delete comment #N (players drop it too)
+  comments clear all         delete every comment
+Logo and covers (players show them as the station draws them)
+  cover                      logo, effects, the cover on air, sent or not
+  cover send on|off          send logo and covers to players (default on)
+  cover logo PATH | cover logo name   a picture (png, jpg, gif, webp) or the station name with the icon (PATH from the terminal only)
+  cover fx logo|track EFFECT   lkd, neon, dots, lcd, scan, ansi, original
+  cover default PATH | cover default none   picture for tracks without one, else a grey record (PATH from the terminal only)
 NomadNet page
   page                       page state, node address
   page on|off                serve it as a NomadNet node
@@ -179,10 +216,10 @@ Replies (LXMF autoresponder and RRC room lines)
   reply KEY TEXT             set it (\\n = new line), reply KEY default = back to default"""
 
 
-READ_ONLY = {"help", "status", "id", "listeners", "log", "list", "find", "added", "inputs", "outputs", "replies", "folders",
+READ_ONLY = {"help", "status", "relay", "id", "listeners", "log", "list", "find", "added", "inputs", "outputs", "replies", "folders",
              "version", "banned"}
-READ_ONLY_BARE = {"stats", "source", "volume", "name", "show", "hide", "schedule", "transmission", "admin", "page", "chat", "master",
-                  "remote"}  # read only without arguments
+READ_ONLY_BARE = {"relays", "stats", "source", "volume", "name", "show", "hide", "schedule", "transmission", "admin", "page", "chat", "master", "lyrics",
+                  "remote", "votes", "cover", "hearts", "comments"}  # read only without arguments
 # not by LXMF: quitting, paths on the station's disk, who is admin
 REMOTE_BLOCKED = {"shutdown", "save", "add", "import", "unadd", "admin", "set_admin", "identity", "remote"}
 REMOTE_BARE = {"admin", "remote"}  # blocked only with arguments
@@ -191,10 +228,12 @@ STREAMS = {"watch", "follow", "audiocheck"}  # keep sending until Enter: termina
 
 HELP_KEYS = {"station": "Station", "source": "Source", "folder": "Folder", "playlist": "Playlist",
              "output": "Output", "schedule": "Schedule", "master": "Master", "page": "NomadNet", "nomadnet": "NomadNet",
-             "chat": "RRC", "rrc": "RRC", "replies": "Replies", "reply": "Replies"}
+             "chat": "RRC", "rrc": "RRC", "replies": "Replies", "reply": "Replies", "lyrics": "Lyrics", "votes": "Votes", "vote": "Votes",
+             "hearts": "Hearts", "comments": "Hearts", "cover": "Logo", "covers": "Logo"}
 HELP_INDEX = ("Station commands by LXMF (admin), one section at a time:\n"
               "  help station   help source   help folder   help playlist   help output\n"
-              "  help schedule   help master   help page   help chat   help replies\n"
+              "  help schedule   help master   help lyrics   help votes   help hearts   help cover\n"
+              "  help page   help chat   help replies\n"
               "Also: info / link / subscribe / unsubscribe")
 
 
@@ -202,7 +241,7 @@ def help_section(text, key):
     """One section of the help (its title and lines), by a word: help master, help chat..."""
     want = HELP_KEYS.get(key.lower())
     if want is None:
-        raise CtlError("help SECTION: " + " ".join(k for k in HELP_KEYS if k not in ("nomadnet", "rrc", "reply")))
+        raise CtlError("help SECTION: " + " ".join(k for k in HELP_KEYS if k not in ("nomadnet", "rrc", "reply", "vote", "comments", "covers")))
     out, on = [], False
     for line in text.split("\n"):
         if line and not line.startswith(" "):
@@ -239,6 +278,12 @@ def split_line(line):
         return list(lex)
     except ValueError as e:
         raise CtlError(f"cannot read the command: {e}")
+
+
+def _unquote(t):
+    """One pair of outer quotes off: a word with spaces comes quoted from --ctl."""
+    t = (t or "").strip()
+    return t[1:-1].strip() if len(t) > 1 and t[0] == t[-1] and t[0] in ("'", '"') else t
 
 
 def _onoff(v):
@@ -294,6 +339,7 @@ class Station:
         self.restart_fn = None  # (notify LXMF hash or None, new_identity) -> restarts the station
         self.shutdown_fn = None  # GUI: closes the window; None = stop_all
         self.storage = storage
+        mastering.load_user_presets(storage)
         self.identity_path = os.path.join(storage, "identity")  # the file the station runs on
         self.resume = None  # (track, position) to start from after a restart
         self.asker = None  # LXMF hash of the admin running the command now
@@ -375,8 +421,34 @@ class Station:
         if pl and (self.s["beat_on"] or self.s["norm_on"]):
             self.bpm.want(pl.items())
 
+    def station_name(self):
+        if self.s.get("mode") == "relay":
+            import relay
+            return relay.full_name(self.s.get("name"), self.s.get("relay_origin_name"))
+        return self.s["name"] or "radio-lxst"
+
+    def relay_link(self):
+        """The link to the origin station (relay mode), made once."""
+        import relay
+        rel = getattr(self, "relay", None)
+        if rel is None:
+            rel = self.relay = relay.Relay(self, self.radio.identity, self.s["relay_id"])
+        elif rel.call_id != self.s["relay_id"].strip().lower():
+            rel.set_origin(self.s["relay_id"])
+        return rel
+
     def make_source(self):
         s = self.s
+        if s["mode"] == "relay":
+            if not s["relay_id"].strip():
+                raise CtlError("no origin station set: source relay CALLID")
+            rel = self.relay_link()
+            rel.want = True
+            if not rel.ready():
+                if rel.client.state in ("idle", "failed", "ended"):
+                    rel.tune()
+                raise CtlError("waiting for the origin station: on air by itself when it plays")
+            return rel.source()
         if s["mode"] == "url":
             if not s["url"].strip():
                 raise CtlError("no stream URL set: source url URL")
@@ -417,8 +489,17 @@ class Station:
         rl.set_phone_60(s["phone_60"])
         r.show_name = show_clean(s.get("show_name"))
         r.hide_titles = bool(s.get("hide_titles"))
+        r.send_lyrics = bool(s.get("send_lyrics"))
+        r.accept_votes = bool(s.get("accept_votes", True))
+        r.accept_comments = bool(s.get("accept_comments", True))
+        r.send_covers = bool(s.get("send_covers", True))
+        r.logo_path = s.get("logo") or ""
+        r.default_cover = s.get("default_cover") or ""
+        r.logo_fx = covers.effect_key(s.get("logo_fx")) or "lkd"
+        r.cover_fx = covers.effect_key(s.get("cover_fx")) or "original"
+        r.allow_relay = bool(s.get("allow_relay"))
         if not r.on_air:
-            r.name = s["name"] or "radio-lxst"
+            r.name = self.station_name()
 
     def go_on_air(self):
         r = self.radio
@@ -428,7 +509,7 @@ class Station:
             return "already waiting for the stamps, on air when ready"
         src = self.make_source()
         rl.set_frame_ms(int(self.s["frame_ms"]))
-        r.name = self.s["name"] or "radio-lxst"
+        r.name = self.station_name()
         r.start(src)
         return "on air" if r.on_air else "preparing stamps, on air when ready"
 
@@ -442,7 +523,7 @@ class Station:
 
     # one command line -> reply lines
     def run(self, line, who="terminal", remote=False):
-        raw = re.match(r"\s*(chat\s+say|chat\s+topic|page\s+text|page\s+name|master\s+set\s+\w+|show|transmission|name|reply\s+\w+)"
+        raw = re.match(r"\s*(chat\s+say|chat\s+topic|page\s+text|page\s+name|master\s+set\s+\w+|master\s+(?:import|export|save|delete)|lyrics\s+search|show|transmission|name|reply\s+\w+)"
                        r"\s+(.*\S)\s*$", line, re.I | re.S)
         args = raw.group(1).split() + [raw.group(2)] if raw else split_line(line)  # free text: kept as typed
         if not args:
@@ -462,7 +543,9 @@ class Station:
             if (cmd.replace("-", "_") in REMOTE_BLOCKED and (a or cmd not in REMOTE_BARE) and not link_off) \
                     or (cmd == "source" and low[:1] == ["folder"] and not self.known_folder(" ".join(a[1:]))) \
                     or (cmd == "page" and low[:1] == ["file"] and len(a) > 1 and low[1] not in ("on", "off")) \
-                    or (cmd == "schedule" and low[:1] == ["add"]):
+                    or (cmd == "schedule" and low[:1] == ["add"]) \
+                    or (cmd == "cover" and low[:1] in (["logo"], ["default"]) and len(a) > 1 and low[1] not in ("name", "none")) \
+                    or (cmd == "master" and low[:1] == ["import"] and not _unquote(" ".join(a[1:])).startswith("{")):
                 raise CtlError(f"{line.strip()}: only from the station's terminal")
             if cmd == "lxmf" and [w for w in low if w != "admin"][:1] in (["off"], ["no"], ["0"], ["false"]):
                 raise CtlError(f"{line.strip()}: only from the station's terminal (it would cut this channel)")
@@ -577,9 +660,157 @@ class Station:
         top = station_stats.top_tracks(self.radio.storage)
         if top:
             out += ["", "Most played"] + [f"{n:>5}x  {name}" for n, _, name in top]
+        liked = self.radio.votes.top(10)
+        if liked:
+            out += ["", "Most liked"] + [f"{up:>4} up {down:>4} down  {name}" for up, down, name in liked]
         fans = self.radio.stats.top_listeners(10)
         if fans:
             out += ["", "Top listeners (who sent a name)"] + [f"{station_stats.dur(sec):>9}  {name}" for name, sec in fans]
+        return out
+
+    def c_cover(self, a):
+        """Station logo and track covers: what is sent, the effects, the logo picture."""
+        r, low = self.radio, [w.lower() for w in a]
+        fx_list = ", ".join(k for k, _ in covers.EFFECTS)
+        if low[:1] == ["send"] and len(a) == 2 and low[1] in ("on", "off"):
+            self.set(send_covers=low[1] == "on")
+            r.send_covers = self.s["send_covers"]
+            return f"logo and covers {'sent to players' if r.send_covers else 'not sent'}" + self.saved_note()
+        if low[:1] == ["fx"] and len(a) == 3 and low[1] in ("logo", "track"):
+            k = covers.effect_key(a[2])
+            if not k:
+                raise CtlError(f"effects: {fx_list}")
+            if low[1] == "logo":
+                self.set(logo_fx=k)
+                r.logo_fx = k
+            else:
+                self.set(cover_fx=k)
+                r.cover_fx = k
+            return f"{low[1]} effect {covers.EFFECT_NAMES[k]}" + self.saved_note()
+        if low[:1] == ["logo"] and len(a) >= 2:
+            if low[1] in ("name", "none"):
+                self.set(logo="")
+                r.logo_path = ""
+                return "logo: the station name with the icon" + self.saved_note()
+            path = _unquote(" ".join(a[1:]))
+            if not os.path.isfile(path):
+                raise CtlError(f"no such file: {path}")
+            if not covers.load(path, 8, "fit"):
+                raise CtlError(f"not a picture ffmpeg can read: {path}")
+            dst = r.covers.save_logo(path)
+            self.set(logo=dst)
+            r.logo_path = dst
+            return f"logo: {os.path.basename(path)} (copied to {dst})" + self.saved_note()
+        if low[:1] == ["default"] and len(a) >= 2:
+            if low[1] in ("none", "off") and len(a) == 2:
+                self.set(default_cover="")
+                r.default_cover = ""
+                return "default cover: none (grey record)" + self.saved_note()
+            path = _unquote(" ".join(a[1:]))
+            if not os.path.isfile(path):
+                raise CtlError(f"no such file: {path}")
+            if not covers.load(path, 8, "fit"):
+                raise CtlError(f"not a picture ffmpeg can read: {path}")
+            dst = r.covers.save_logo(path, "default_cover")
+            self.set(default_cover=dst)
+            r.default_cover = dst
+            return f"default cover: {os.path.basename(path)} (copied to {dst})" + self.saved_note()
+        if a:
+            raise CtlError(f"cover | cover send on|off | cover logo PATH|name | cover default PATH|none | "
+                           f"cover fx logo|track EFFECT ({fx_list})")
+        lg, cv = r.cover_ids()
+        out = [f"logo and covers {'sent to players' if r.send_covers else 'not sent'}",
+               f"logo: {r.logo_path or 'the station name with the icon'}, effect {covers.EFFECT_NAMES[r.logo_fx]}"
+               + (f", {lg}" if lg else ""),
+               f"track covers: effect {covers.EFFECT_NAMES[r.cover_fx]}"
+               + (" (titles hidden: folder and default covers only)" if r.hide_titles else ""),
+               f"default cover: {r.default_cover or 'none (grey record)'}",
+               f"your covers: {os.path.join(r.storage, 'covers', 'tracks')} (file name = track name), "
+               f"{os.path.join(r.storage, 'covers', 'folders')} (file name = folder name)"]
+        if cv:
+            d = r.covers.get(cv)
+            size = len(d["f"]) + len(d.get("p") or b"") if d else 0
+            out.append(f"on air: {cv}, {size} bytes")
+        return out
+
+    def c_hearts(self, a):
+        """Hearts to the station: how many, who, clear."""
+        r = self.radio
+        if a:
+            if [w.lower() for w in a] != ["clear", "all"]:
+                raise CtlError("hearts | hearts clear all")
+            r.hearts.clear()
+            return "hearts cleared"
+        rows = r.hearts.names()
+        out = [f"hearts: {len(rows)}" + ("" if r.accept_comments else " (off: comments on to take them)")]
+        out += [f"  {time.strftime('%d/%m %H:%M', time.localtime(t))}  {n or '(no name)'}" for n, t in rows[:20]]
+        if len(rows) > 20:
+            out.append(f"  ... and {len(rows) - 20} more")
+        return out
+
+    def c_comments(self, a):
+        """Comments of the players: list, on/off, delete."""
+        r, what = self.radio, (a[0].lower() if a else "")
+        if what in ("on", "off") and len(a) == 1:
+            self.set(accept_comments=what == "on")
+            r.accept_comments = self.s["accept_comments"]
+            return f"hearts and comments {'on' if r.accept_comments else 'off'}" + self.saved_note()
+        if what in ("del", "delete"):
+            try:
+                n = int(a[1].lstrip("#"))
+            except (IndexError, ValueError):
+                raise CtlError("comments del N (N = the #number in the list)")
+            if not r.comments.delete(n):
+                raise CtlError(f"no comment #{n}")
+            return f"comment #{n} deleted"
+        if what == "clear":
+            if [w.lower() for w in a[1:]] != ["all"]:
+                raise CtlError("comments clear all (every comment is deleted)")
+            r.comments.clear()
+            return "comments cleared"
+        n = 20
+        if a:
+            try:
+                n = max(1, min(200, int(a[0])))
+            except ValueError:
+                raise CtlError("comments | comments N | comments on|off | comments del N | comments clear all")
+        rows = r.comments.latest(n)
+        out = [f"comments {'on' if r.accept_comments else 'off'}, hearts {r.hearts.count()}"]
+        if not rows:
+            return out + ["no comments yet"]
+        for x in rows:
+            on = f"track {x.get('tn') or '?'}" if x.get("k") else "station"
+            when = time.strftime("%d/%m %H:%M", time.localtime(x.get("at", 0)))
+            out.append(f"#{x['i']} {when} {x.get('w') or '(no name)'} on {on}:")
+            out += [f"    {line}" for line in str(x.get("tx", "")).split("\n")]
+        return out
+
+    def c_votes(self, a):
+        """Likes and dislikes: the track on air, the tops, on/off, clear."""
+        r, what = self.radio, (a[0].lower() if a else "")
+        if what in ("on", "off"):
+            self.set(accept_votes=what == "on")
+            r.accept_votes = self.s["accept_votes"]
+            return f"votes {'on: players can like and dislike' if r.accept_votes else 'off'}" + self.saved_note()
+        if what == "clear":
+            if [w.lower() for w in a[1:]] != ["all"]:
+                raise CtlError("votes clear all (every vote is forgotten)")
+            r.votes.clear()
+            return "votes cleared"
+        if what in ("top", "worst"):
+            rows = r.votes.top(20, worst=what == "worst")
+            if not rows:
+                return "no votes yet"
+            return [f"{up:>4} up {down:>4} down  {name}" for up, down, name in rows]
+        if a:
+            raise CtlError("votes | votes top | votes worst | votes on|off | votes clear all")
+        out = [f"votes {'on' if r.accept_votes else 'off'}"]
+        vt = r.vote_track()
+        if not vt:
+            return out + ["nothing to vote on air now"]
+        up, down = r.votes.counts(vt[0])
+        out.append(f"on air: {vt[2]}: {up} up, {down} down")
+        out += [f"  {'up  ' if v > 0 else 'down'}  {name or '(no name)'}" for v, name in r.votes.voters(vt[0])]
         return out
 
     def _folder_opts_text(self):
@@ -597,7 +828,34 @@ class Station:
     def _source_set(self):
         s = self.s
         return {"url": f"stream {s['url'] or '(none)'}", "folder": f"folder {s['folder'] or '(none)'}",
-                "line": f"input {s['input_device'] or '(none)'}"}.get(s["mode"], s["mode"])
+                "line": f"input {s['input_device'] or '(none)'}",
+                "relay": f"relay of {s['relay_id'] or '(none)'}"}.get(s["mode"], s["mode"])
+
+    def c_relays(self, a):
+        """Whether Radio Relays may put this station on air again."""
+        if a:
+            self.set(allow_relay=_onoff(a[0]))
+            self.apply_output()
+        n = sum(1 for l in self.radio.listeners.values() if getattr(l, "relay", False) and l.state == "listening")
+        return f"relays {'allowed' if self.s.get('allow_relay') else 'not allowed'}" + (f", {n} relaying now" if n else "") \
+            + (self.saved_note() if a else "")
+
+    def c_relay(self, a):
+        """Relay mode: origin, its state, the relay's own."""
+        if self.s.get("mode") != "relay":
+            return "not a relay (source relay CALLID makes it one)"
+        rel = getattr(self, "relay", None)
+        if rel is None:
+            return [f"relay off air  as {self.station_name()}", f"origin {self.s['relay_id']}  not tuned (onair)"]
+        if a and a[0].lower() == "json":
+            r = self.radio
+            return json.dumps({"on": bool(r.on_air), "pending": r.pending_source is not None, "want": rel.want,
+                               "name": self.station_name(), "own": self.s.get("name", ""),
+                               "origin": rel.call_id, "origin_name": rel.origin_name, "origin_state": rel.origin_state(),
+                               "track": rel.track()[0], "cid": r.identity_hash,
+                               "listeners": sum(1 for l in r.listeners.values() if l.state == "listening"),
+                               "slots": r.slots, "buffer": round(rel.feed.buffer_s, 1), "mon": bool(r.monitor)})
+        return rel.status_lines()
 
     def c_onair(self, a):
         return self.go_on_air()
@@ -619,7 +877,7 @@ class Station:
         if a:
             return self._announce_set(a)
         if not r.on_air:
-            r.name = self.s["name"] or "radio-lxst"
+            r.name = self.station_name()
         if r.announce():
             return "announcing"
         return (f"held: one announce every {rl.ANNOUNCE_MIN_GAP // 60} min at most, "
@@ -1147,6 +1405,15 @@ class Station:
             self.playlist_for(path)
         elif kind in ("input", "line"):
             self.set(mode="line", input_device=rest)
+        elif kind == "relay":
+            try:
+                if len(bytes.fromhex(rest)) != 16:
+                    raise ValueError
+            except ValueError:
+                raise CtlError("source relay CALLID: the Call ID of the origin station (32 hex)")
+            self.set(mode="relay", relay_id=rest.lower(), relay_origin_name="")
+            if getattr(self, "relay", None):
+                self.relay.set_origin(rest)
         else:
             raise CtlError("source url URL | source folder PATH | source input DEVICE")
         what = "switch to put it on air now" if self.radio.on_air else "onair to start"
@@ -1462,6 +1729,45 @@ class Station:
         pl.remove_added(path)
         return f"forgot {path}: {n0 - len(pl.items())} track(s) less (files stay on disk)"
 
+    def _subfolder(self, pl, arg):
+        """A subfolder of the playlist folder: its name inside the folder or its path, never a path outside."""
+        path = os.path.abspath(os.path.join(pl.folder, arg))
+        if os.path.normcase(path) == os.path.normcase(pl.folder) or not pl._under(path, pl.folder) \
+                or ".." in arg.replace("\\", "/").split("/"):
+            raise CtlError("not a subfolder of the playlist folder")
+        return path
+
+    def c_exclude(self, a):
+        pl = self._pl()
+        arg = " ".join(a).strip()
+        if not arg:
+            skip = pl.excluded()
+            if not skip:
+                return "no subfolder left out (exclude SUBFOLDER)"
+            return [f"left out of {pl.folder}:"] + [f"  {i}) {os.path.relpath(d, pl.folder)}" for i, d in enumerate(skip, 1)]
+        path = self._subfolder(pl, arg)
+        if not os.path.isdir(path):
+            raise CtlError(f"no folder {os.path.relpath(path, pl.folder)} in the playlist folder")
+        n0 = len(pl.items())
+        if not pl.exclude(path):
+            return f"{os.path.relpath(path, pl.folder)} is left out already"
+        return f"{os.path.relpath(path, pl.folder)} left out: {n0 - len(pl.items())} track(s) less (files stay on disk)"
+
+    def c_include(self, a):
+        pl = self._pl()
+        arg = " ".join(a).strip()
+        skip = pl.excluded()
+        if arg.isdigit() and 1 <= int(arg) <= len(skip):
+            path = skip[int(arg) - 1]
+        elif arg:
+            path = self._subfolder(pl, arg)
+        else:
+            raise CtlError("include N|SUBFOLDER, N from exclude")
+        n0 = len(pl.items())
+        if not pl.exclude(path, on=False):
+            raise CtlError(f"{os.path.relpath(path, pl.folder)} is not left out")
+        return f"{os.path.relpath(path, pl.folder)} back: {len(pl.items()) - n0} track(s) more"
+
     def c_unplayed(self, a):
         pl = self._pl()
         paths = self._tracks(pl, a)
@@ -1563,18 +1869,20 @@ class Station:
     def c_master(self, a):
         s = self.s
         if a and a[0].lower() == "presets":
-            return [f"{n:18} {d}" for n, (d, _) in mastering.CHAIN_PRESETS.items()]
+            return [f"{n:18} {d}" for n, (d, _) in mastering.all_presets().items()]
         if a and a[0].lower() in ("on", "off"):
             self.set(master_on=_onoff(a[0]))
             self.apply_output()
             return self.master_lines() + ([self.saved_note().strip()] if self.saved_note() else [])
         if a and a[0].lower() == "set":
             return self._master_set(a[1:])
+        if a and a[0].lower() in ("export", "save", "import", "delete"):
+            return self._master_share(a[0].lower(), " ".join(a[1:]).strip())
         if a and a[0].lower() == "preset":
             name = " ".join(a[1:]).lower()
-            hit = next((n for n in mastering.CHAIN_PRESETS if n.lower() == name), None)
+            hit = next((n for n in mastering.all_presets() if n.lower() == name), None)
             if hit is None:
-                raise CtlError("presets: " + ", ".join(mastering.CHAIN_PRESETS))
+                raise CtlError("presets: " + ", ".join(mastering.all_presets()))
             self.set(**mastering.preset_settings(hit))
             self.apply_output()
             return self.master_lines() + ([self.saved_note().strip()] if self.saved_note() else [])
@@ -1729,13 +2037,106 @@ class Station:
             out.append(f"master out costs {st['ms']:.1f} ms a frame")
         return out
 
+    def _master_share(self, what, rest):
+        """master export|save NAME [| DESC], master import TEXT|FILE, master delete NAME."""
+        rest = _unquote(rest)
+        if what == "import":
+            if not rest:
+                raise CtlError("master import TEXT (what master export printed) or FILE (terminal only)")
+            text = rest
+            if not rest.startswith("{"):
+                try:
+                    with open(os.path.expanduser(rest.strip('"')), encoding="utf-8") as f:
+                        text = f.read(200_000)
+                except (OSError, UnicodeDecodeError) as e:
+                    raise CtlError(f"master import: {e}")
+            try:
+                name, desc, chain, notes = mastering.read_preset_text(text)
+            except ValueError as e:
+                raise CtlError(f"master import: {e}")
+            name = mastering.save_user_preset(self.storage, name, desc, chain)
+            self.set(**mastering.preset_settings(name))
+            self.apply_output()
+            return [f"master preset {name} imported and on"] + notes[:5] + \
+                ([self.saved_note().strip()] if self.saved_note() else [])
+        name, _, desc = rest.partition("|")
+        name, desc = _unquote(name), _unquote(desc)
+        name, desc = " ".join(name.split())[:mastering.NAME_MAX], " ".join(desc.split())[:mastering.DESC_MAX]
+        if what == "delete":
+            hit = next((n for n in mastering.USER_PRESETS if n.lower() == name.lower()), None)
+            if not hit or not mastering.delete_user_preset(self.storage, hit):
+                raise CtlError("master delete NAME: one of your presets: " + (", ".join(mastering.USER_PRESETS) or "none yet"))
+            if self.s.get("master_preset") == hit:
+                self.set(master_preset="Custom")
+            return f"master preset {hit} deleted"
+        if not name:
+            raise CtlError(f"master {what} NAME [| DESCRIPTION]")
+        chain = {k: self.s[k] for k in mastering.DEFAULTS}
+        if what == "save":
+            name = mastering.save_user_preset(self.storage, name, desc, chain)
+            self.set(master_preset=name)
+            return f"master preset {name} saved, in master presets now" + self.saved_note()
+        return json.dumps(json.loads(mastering.preset_text(name, desc, chain)), separators=(",", ":"))
+
+    def c_lyrics(self, a):
+        """Lyrics of the track on air: what the station found, sent to players or not, search and pick by hand."""
+        import lyrics as L
+        r = self.radio
+        r.lyrics_remote = time.time()  # asked here: looked up even when nobody else wants them
+        what = a[0].lower() if a else ""
+        if what == "send":
+            if len(a) < 2:
+                raise CtlError("lyrics send on|off")
+            self.set(send_lyrics=_onoff(a[1]))
+            self.apply_output()
+            return f"lyrics sent to players {'on' if self.s['send_lyrics'] else 'off'}" + \
+                (" - not while titles are hidden (hide off)" if self.s["send_lyrics"] and r.hide_titles else "") + \
+                self.saved_note()
+        st = r.lyrics_now()
+        if what == "search":
+            q = " ".join(a[1:]).strip() or (st or {}).get("text", "")
+            if not q:
+                raise CtlError("lyrics search TEXT (nothing on air to search for)")
+            try:
+                rows = [x for x in r.lyrics_engine()._get("search", q=q) or [] if isinstance(x, dict)][:15]
+            except Exception as e:
+                raise CtlError(f"LRCLIB: {e}")
+            self.lyr_rows = (st or {}).get("text", ""), rows
+            if not rows:
+                return f"nothing found for {q}"
+            return [f"{i}) {x.get('artistName', '')} - {x.get('trackName', '')}  {int(x.get('duration') or 0) // 60}:"
+                    f"{int(x.get('duration') or 0) % 60:02d}  {'synced' if x.get('syncedLyrics') else 'plain' if x.get('plainLyrics') else 'instrumental'}"
+                    for i, x in enumerate(rows, 1)] + ["lyrics pick N = use it for the track on air"]
+        if what == "pick":
+            text, rows = getattr(self, "lyr_rows", ("", []))
+            n = int(_num(a[1] if len(a) > 1 else "", 1, max(1, len(rows)), int)) if rows else 0
+            if not rows or not text or text != (st or {}).get("text"):
+                raise CtlError("lyrics search first, while the same track is on air")
+            r.lyrics_engine().pin(text, rows[n - 1])
+            return f"lyrics for {text}: {rows[n - 1].get('artistName', '')} - {rows[n - 1].get('trackName', '')}, kept"
+        if what == "again":
+            if not st:
+                raise CtlError("nothing on air to look up")
+            r.lyrics_engine().forget(st["text"])
+            return f"lyrics of {st['text']}: looked up again"
+        send = "sent to players" if self.s.get("send_lyrics") and not r.hide_titles else \
+            "not sent (hide is on)" if self.s.get("send_lyrics") else "not sent to players"
+        if not st:
+            return f"lyrics: nothing to look up on air ({send})"
+        head = f"{st['text']}: {st['status']}" + (f" from {st['src']}" if st.get("src") else "") + \
+            (", synced" if st.get("synced") else "") + f"  ({send})"
+        if what != "show" or st["status"] != "found":
+            return head + ("\n(lyrics show = the text, lyrics again, lyrics search TEXT, lyrics send on|off)" if not what else "")
+        lines = [l for _, l in st["synced"]] if st.get("synced") else st.get("plain", [])
+        return [head] + lines
+
     def c_name(self, a):
         name = " ".join(a).strip()
         if not name:
             return self.radio.name
         self.set(name=name)
         self.apply_output()
-        return f"name {name}" + (" (on air: from the next onair)" if self.radio.on_air else "") + self.saved_note()
+        return f"name {self.station_name()}" + (" (on air: from the next onair)" if self.radio.on_air else "") +             self.saved_note()
 
     def c_show(self, a):
         show = show_clean(" ".join(a))
@@ -1792,6 +2193,8 @@ class Station:
         self.apply_output()
         warn = " - no show name: listeners see no title (set one with: show NAME)" \
             if on and not self.radio.show_name else ""
+        if on and self.s.get("send_lyrics"):
+            warn += " - lyrics are not sent to players while titles are hidden"
         return f"hide {'on' if on else 'off'}{warn}" + self.saved_note()
 
     def c_slots(self, a):

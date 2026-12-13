@@ -1,4 +1,5 @@
 """MASTER OUT tab of the station: the master chain (master.py) plus the limiter and Normalize of the volume row."""
+import json
 import tkinter as tk
 from tkinter import ttk
 
@@ -49,8 +50,12 @@ class MasterTab:
         ttk.Checkbutton(top, text="Master DSP", variable=self._var("master_on", tk.BooleanVar)).pack(side="left")
         ttk.Label(top, text="Preset").pack(side="left", padx=(16, 4))
         self.v_chain = tk.StringVar(value=self.s.get("master_preset") or "Custom")
-        cb = ttk.Combobox(top, textvariable=self.v_chain, values=list(mastering.CHAIN_PRESETS) + ["Custom"],
-                          state="readonly", width=17)
+        self.storage = getattr(app.radio, "storage", None)  # None = the remote: presets live at the station
+        self.remote = getattr(app, "preset_cmd", None)  # the remote: preset changes go as --ctl lines
+        if self.storage:
+            mastering.load_user_presets(self.storage)
+        cb = self.chain_cb = ttk.Combobox(top, textvariable=self.v_chain, state="readonly", width=17)
+        self._fill_chains()
         cb.pack(side="left")
         cb.bind("<<ComboboxSelected>>", lambda e: self._chain_picked())
         self.chain_desc = ttk.Label(top, text="", style="Dim.TLabel")
@@ -68,6 +73,8 @@ class MasterTab:
         self._deess(right)
         self._comp(right)
         self._sat(right)
+        if self.storage or self.remote:
+            self._share(f)
         for k, var in self.v.items():
             var.trace_add("write", lambda *a, k=k: self._changed(k))
         self._show_bands()
@@ -386,6 +393,186 @@ class MasterTab:
         self.sync()
         self.app.radio.master.configure(self.s)
         self.app.save()
+        self._share_state()
+
+    # sharing presets
+    def _share(self, f):
+        row = ttk.Frame(f)
+        row.grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self._title(row, "Presets", pady=0)
+        row.winfo_children()[-1].pack_configure(side="left", padx=(0, 8))
+        for text, cmd in (("Import", self._import), ("Export", self._export), ("Copy", self._copy),
+                          ("Paste", self._paste)):
+            ttk.Button(row, text=text, command=cmd).pack(side="left", padx=(0, 4))
+        self.del_btn = ttk.Button(row, text="Delete", command=self._delete)
+        self.del_btn.pack(side="left", padx=(0, 4))
+        self.share_msg = ttk.Label(row, text="", style="Dim.TLabel")
+        self.share_msg.pack(side="left", padx=(8, 0))
+        self._share_state()
+
+    def _keep(self, name, desc, settings, text=None):
+        """A preset kept in the list: here, or at the station for the remote (text = an import to send)."""
+        if not self.remote:
+            return mastering.save_user_preset(self.storage, name, desc, settings)
+        name = mastering.free_name(" ".join(str(name).replace("|", "/").split())[:mastering.NAME_MAX] or "Custom")
+        mastering.USER_PRESETS[name] = (desc, mastering.clean_settings(settings)[0])
+        if text is not None:
+            self.remote("master import " + json.dumps(json.loads(mastering.preset_text(name, desc, settings)),
+                                                        separators=(",", ":")))
+        else:
+            self.remote(f"master save {name} | {desc}")
+        return name
+
+    def _fill_chains(self):
+        self.chain_cb.configure(values=list(mastering.CHAIN_PRESETS) + list(mastering.USER_PRESETS) + ["Custom"])
+
+    def _share_state(self):
+        if not (self.storage or self.remote):
+            return
+        self.del_btn.state(["!disabled"] if self.v_chain.get() in mastering.USER_PRESETS else ["disabled"])
+
+    def _say(self, text):
+        self.share_msg.configure(text=text)
+
+    def _current(self, then):
+        """Asks name and description of the chain on now, then then(name, desc, settings)."""
+        if self._job:
+            self.frame.after_cancel(self._job)
+            self._apply()
+        cur = self.v_chain.get()
+        p = mastering.all_presets().get(cur)
+        win = tk.Toplevel(self.frame)
+        win.title("Master preset")
+        win.transient(self.frame.winfo_toplevel())
+        win.configure(bg=U.PANEL)
+        box = ttk.Frame(win, padding=12)
+        box.pack(fill="both", expand=True)
+        v_name = tk.StringVar(value=cur if cur != "Custom" else "")
+        v_desc = tk.StringVar(value=p[0] if p else "")
+        ttk.Label(box, text="Name").grid(row=0, column=0, sticky="w")
+        e = ttk.Entry(box, textvariable=v_name, width=26)
+        e.grid(row=0, column=1, sticky="w", pady=2)
+        ttk.Label(box, text="Description").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ttk.Entry(box, textvariable=v_desc, width=50).grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Label(box, text="Kept in the Preset menu too.", style="Dim.TLabel").grid(row=2, column=1, sticky="w")
+
+        def ok(event=None):
+            name = " ".join(v_name.get().split())[:mastering.NAME_MAX]
+            if not name:
+                e.focus_set()
+                return
+            desc = " ".join(v_desc.get().split())[:mastering.DESC_MAX]
+            win.destroy()
+            settings = {k: self.s[k] for k in mastering.DEFAULTS}
+            if name in mastering.CHAIN_PRESETS and name == cur:
+                then(name, desc, settings)  # a built-in one as it is: shared, not copied in the list
+                return
+            try:
+                name = self._keep(name, desc, settings)
+            except OSError as ex:
+                self._say(f"Could not save: {ex}")
+                return
+            self._fill_chains()
+            self.v_chain.set(name)
+            self.s["master_preset"] = name
+            self.app.save()
+            self._on_state()
+            self._share_state()
+            then(name, desc, settings)
+
+        btns = ttk.Frame(box)
+        btns.grid(row=3, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        ttk.Button(btns, text="OK", command=ok).pack(side="left", padx=(0, 4))
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="left")
+        win.bind("<Return>", ok)
+        win.bind("<Escape>", lambda ev: win.destroy())
+        e.focus_set()
+        win.grab_set()
+
+    def _export(self):
+        import re
+        from tkinter import filedialog
+
+        def write(name, desc, settings):
+            path = filedialog.asksaveasfilename(parent=self.frame, title="Export master preset", defaultextension=".json",
+                                                initialfile=re.sub(r"[^\w\- ]", "_", name) + ".json",
+                                                filetypes=[("Master preset", "*.json")])
+            if not path:
+                return
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(mastering.preset_text(name, desc, settings))
+            except OSError as ex:
+                self._say(f"Could not export: {ex}")
+                return
+            self._say(f"{name} exported to {path}")
+        self._current(write)
+
+    def _copy(self):
+        def put(name, desc, settings):
+            U.copy_text(self.frame, mastering.preset_text(name, desc, settings))
+            self._say(f"{name} copied: paste it in a chat or in Paste of another station")
+        self._current(put)
+
+    def _import(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.frame, title="Import master preset",
+                                          filetypes=[("Master preset", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read(200_000)
+        except (OSError, UnicodeDecodeError) as ex:
+            self._say(f"Not imported: {ex}")
+            return
+        self._take(text, "imported")
+
+    def _paste(self):
+        try:
+            text = self.frame.clipboard_get()
+        except tk.TclError:
+            text = ""
+        self._take(text, "pasted")
+
+    def _take(self, text, how):
+        """A shared preset: kept in the list and put on air."""
+        try:
+            name, desc, settings, notes = mastering.read_preset_text(text)
+        except ValueError as ex:
+            self._say(f"Not {how}: {ex}")
+            return
+        replaced = mastering.free_name(name) in mastering.USER_PRESETS
+        try:
+            name = self._keep(name, desc, settings, text)
+        except OSError as ex:
+            self._say(f"Could not save: {ex}")
+            return
+        self._fill_chains()
+        self.v_chain.set(name)
+        if self.remote:  # the station puts it on air itself (master import)
+            self.s.update(mastering.preset_settings(name))
+            self.sync()
+        else:
+            self._chain_picked()
+        self._say(f"{name} {how} and on" + (" (it replaced the one with the same name)" if replaced else "")
+                  + (". " + "; ".join(notes[:3]) if notes else ""))
+
+    def _delete(self):
+        name = self.v_chain.get()
+        if self.remote:
+            if mastering.USER_PRESETS.pop(name, None) is None:
+                return
+            self.remote(f"master delete {name}")
+        elif not mastering.delete_user_preset(self.storage, name):
+            return
+        self._fill_chains()
+        self.v_chain.set("Custom")
+        self.s["master_preset"] = "Custom"  # the sound stays as it is, only the name goes
+        self.app.save()
+        self._on_state()
+        self._share_state()
+        self._say(f"{name} deleted, its settings stay on as Custom")
 
     def _on_state(self):
         """Master off: its controls greyed (limiter and normalize stay), the main button follows."""
@@ -398,7 +585,7 @@ class MasterTab:
             stack.extend(w.winfo_children())
             if isinstance(w, (ttk.Checkbutton, ttk.Spinbox, ttk.Combobox, ttk.Scale, ttk.Label)):
                 w.state(["!disabled"] if on else ["disabled"])
-        d = mastering.CHAIN_PRESETS.get(self.v_chain.get())
+        d = mastering.all_presets().get(self.v_chain.get())
         self.chain_desc.configure(text=(d[0] if d else "your own settings") if on else
                                   "off: nothing here touches the sound, limiter and normalize still work")
         upd = getattr(self.app, "master_button", None)
@@ -409,6 +596,7 @@ class MasterTab:
         if not self._quiet and self.v_chain.get() != "Custom":
             self.v_chain.set("Custom")  # a change by hand: no longer the preset
             self.chain_desc.configure(text="your own settings")
+            self._share_state()
         if self._job:
             self.frame.after_cancel(self._job)
         self._job = self.frame.after(150, self._apply)
@@ -469,7 +657,10 @@ class MasterTab:
                     if self.v_mb[b][c].get() != t:
                         self.v_mb[b][c].set(t)
             self.v_bands_mode.set(BANDS[1] if int(s["master_comp_bands"]) == 3 else BANDS[0])
+            if self.storage or self.remote:
+                self._fill_chains()  # a preset saved or imported by command
             self.v_chain.set(s.get("master_preset") or "Custom")
+            self._share_state()
         finally:
             self._quiet = False
         self._on_state()

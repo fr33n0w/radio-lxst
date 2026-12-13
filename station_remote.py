@@ -10,6 +10,8 @@ import zlib
 import numpy as np
 import RNS
 
+NO_CONSOLE = 0x00000008 if sys.platform == "win32" else 0  # DETACHED_PROCESS: no conhost per child
+
 SPEC_BANDS = 32       # analyser bands sent, the window regroups them to its width
 SPEC_LO, SPEC_HI = 30.0, 22000.0
 SPEC_FLOOR, SPEC_TOP = -66.0, 6.0
@@ -28,7 +30,8 @@ SETTING_KEYS = ("gain_db", "limiter_on", "limiter_ceiling_db", "norm_on", "norm_
 CHAT_KEYS = ("chat_on", "chat_hub", "chat_room", "chat_topic", "chat_topic_lock", "chat_np", "chat_np_min",
              "chat_greet", "chat_cmds")
 SET_KEYS = ("name", "slots", "show_name", "frame_ms", "announce_on_start", "announce_every_min", "auto_start",
-            "phone_60", "monitor_device", "lxmf_on", "lxmf_every_h", "lxmf_admin", "remote_shutdown")
+            "phone_60", "monitor_device", "lxmf_on", "lxmf_every_h", "lxmf_admin", "remote_shutdown",
+            "send_lyrics", "hide_titles", "allow_relay", "accept_votes", "send_covers", "logo_fx", "cover_fx", "logo", "default_cover")
 PAGE_KEYS = ("page_node", "page_name", "page_file_on", "page_file", "page_colors", "page_stats", "page_top",
              "page_chat", "page_center_all", "page_announce_min", "page_about", "page_custom", "page_ifaces")
 PL_PATCH_MAX = 200    # analysis results sent as changed rows, more = the whole list
@@ -78,7 +81,7 @@ def envelope(path, rate=16000, block=800):
     try:
         cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1", "-i", path,
                "-vn", "-ac", "2", "-ar", str(rate), "-f", "s16le", "pipe:1"]
-        flags = (0x00004000 | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+        flags = (0x00004000 | NO_CONSOLE) if sys.platform == "win32" else 0
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags)
         pk, mn, rest = [], [], b""
         blk = block * 4  # 2 channels, 16 bit
@@ -217,6 +220,92 @@ class Remote:
         self._top = (None, [])
         radio.station.register_request_handler("ctl", response_generator=self._ctl, allow=RNS.Destination.ALLOW_ALL)
         radio.station.register_request_handler("state", response_generator=self._state, allow=RNS.Destination.ALLOW_ALL)
+        radio.station.register_request_handler("cover", response_generator=self._cover, allow=RNS.Destination.ALLOW_ALL)
+        radio.station.register_request_handler("cover_hd", response_generator=self._cover_hd,
+                                               allow=RNS.Destination.ALLOW_ALL)
+        # lrctool: lyrics files made elsewhere, saved next to the tracks of the playlist
+        radio.station.register_request_handler("lyrics_files", response_generator=self._lyr_files,
+                                               allow=RNS.Destination.ALLOW_ALL)
+        radio.station.register_request_handler("lyrics_put", response_generator=self._lyr_put,
+                                               allow=RNS.Destination.ALLOW_ALL)
+        radio.station.register_request_handler("lyrics_del", response_generator=self._lyr_del,
+                                               allow=RNS.Destination.ALLOW_ALL)
+
+    def _lyr_tracks(self):
+        """{name shown in the playlist: path} of the playlist on air (or of the folder set)."""
+        pl = self.st.playlist()
+        return {pl.rel(p): p for p in pl.items()} if pl is not None else None
+
+    def _lyr_files(self, path, data, request_id, link_id, remote_identity, requested_at):
+        lx, err = self._who(remote_identity)
+        if err:
+            return err
+        tracks = self._lyr_tracks()
+        if tracks is None:
+            return {"err": "no playlist: the station plays no folder"}
+        rows = []
+        for rel, p in tracks.items():
+            stem = os.path.splitext(p)[0]
+            kind = "lrc" if os.path.exists(stem + ".lrc") else "txt" if os.path.exists(stem + ".txt") else ""
+            rows.append([rel, kind])
+        return {"z": zlib.compress(json.dumps(rows).encode("utf-8"), 9)}
+
+    def _lyr_put(self, path, data, request_id, link_id, remote_identity, requested_at):
+        lx, err = self._who(remote_identity)
+        if err:
+            return err
+        if not isinstance(data, dict) or data.get("ext") not in ("lrc", "txt") or not isinstance(data.get("z"), bytes):
+            return {"err": "bad request"}
+        tracks = self._lyr_tracks() or {}
+        p = tracks.get(data.get("rel"))
+        if not p:
+            return {"err": "not a track of the playlist"}  # never a path from afar
+        try:
+            d = zlib.decompressobj()
+            body = d.decompress(data["z"], 300_000)
+            if d.unconsumed_tail:
+                return {"err": "too big"}
+            text = body.decode("utf-8")
+        except (zlib.error, UnicodeDecodeError):
+            return {"err": "bad text"}
+        target = os.path.splitext(p)[0] + "." + data["ext"]
+        try:
+            with open(target + ".part", "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            os.replace(target + ".part", target)
+        except OSError as e:
+            return {"err": f"not saved: {e}"}
+        RNS.log(f"Lyrics: {data['rel']}: .{data['ext']} saved by {sl.who(bytes.fromhex(lx))}", RNS.LOG_NOTICE)
+        self._lyr_fresh()
+        return {"ok": True}
+
+    def _lyr_del(self, path, data, request_id, link_id, remote_identity, requested_at):
+        lx, err = self._who(remote_identity)
+        if err:
+            return err
+        p = (self._lyr_tracks() or {}).get(data.get("rel")) if isinstance(data, dict) else None
+        if not p:
+            return {"err": "not a track of the playlist"}
+        gone = []
+        for ext in (".lrc", ".LRC", ".txt", ".TXT"):
+            f = os.path.splitext(p)[0] + ext
+            if os.path.isfile(f):
+                try:
+                    os.remove(f)
+                    gone.append(ext)
+                except OSError as e:
+                    return {"err": f"not removed: {e}"}
+        if gone:
+            RNS.log(f"Lyrics: {data['rel']}: {', '.join(gone)} removed by {sl.who(bytes.fromhex(lx))}", RNS.LOG_NOTICE)
+        self._lyr_fresh()
+        return {"ok": True, "gone": len(gone)}
+
+    def _lyr_fresh(self):
+        """Lyrics already looked up this session are read again: the new file counts now."""
+        eng = getattr(self.radio, "lyrics", None)
+        if eng is not None:
+            with eng._lock:
+                eng.states.clear()
 
     def admins(self):
         path = os.path.join(self.radio.storage, sl.ADMINS_FILE)
@@ -236,6 +325,20 @@ class Remote:
         if lx not in self.admins():
             return None, {"err": "not admin", "lxmf": lx}
         return lx, None
+
+    def _cover(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """Logo / cover by hash for the remote display (each asked once, then kept there)."""
+        lx, err = self._who(remote_identity)
+        if err or not isinstance(data, str):
+            return err
+        return self.radio.picture(data[:16])
+
+    def _cover_hd(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """The big version for the remote's zoom window; None while the station makes it."""
+        lx, err = self._who(remote_identity)
+        if err or not isinstance(data, str):
+            return err
+        return self.radio.picture_hd(data[:16]) or {"wait": 1}
 
     def _ctl(self, path, data, request_id, link_id, remote_identity, requested_at):
         lx, err = self._who(remote_identity)
@@ -317,6 +420,10 @@ class Remote:
                        "folder": bool(src is not None and getattr(src, "folder", None)),
                        "norm_gain": _num(nm.get("gain_db", 0.0)), "track": os.path.basename(wpath) if wpath else None,
                        "late": r.underruns}
+        try:
+            out["info"]["lg"], out["info"]["cv"] = r.cover_ids()  # pictures by hash, asked with "cover"
+        except Exception:
+            pass
         out["s"] = {k: st.s.get(k) for k in SETTING_KEYS}
         if now - self._folders[0] > 5:
             self._folders = (now, st.known_folders())
@@ -332,6 +439,9 @@ class Remote:
             w = self._wave(wpath)
             if w:
                 out["wave"] = (os.path.basename(wpath), w[0], w[1])
+        if data.get("ly"):
+            r.lyrics_remote = now
+            out["lyr"] = self._lyrics(data.get("lyr"))
         with self.lock:
             res = self.results.pop(link_id, [])
             for k in [k for k, v in self.results.items() if v and now - v[-1][3] > RESULTS_KEEP]:
@@ -355,6 +465,11 @@ class Remote:
             out["master"] = {"key": key, "now": now, "red": _num(snap.get("reduction_db"))}
             if data.get("ms_key") != key:
                 out["master"]["s"] = ms
+            user = {n: [d, c] for n, (d, c) in mastering.USER_PRESETS.items()}  # the station's own presets
+            ukey = zlib.crc32(json.dumps(user, sort_keys=True).encode("utf-8"))
+            out["master"]["ukey"] = ukey
+            if data.get("mu_key") != ukey:
+                out["master"]["user"] = user
         elif data.get("tab") == "stats":
             out["stats"] = self._stats(data)
         elif data.get("tab") == "page":
@@ -373,6 +488,22 @@ class Remote:
                                   "node": RNS.Destination.hash(r.identity, "nomadnetwork", "node").hex()}}
         return out
 
+    def _lyrics(self, have):
+        """Lyrics of the track on air for the remote's display: the text only when it is new to it."""
+        import lyrics as L
+        st = self.radio.lyrics_now()
+        if not st:
+            return {"st": "skip", "k": "skip"}
+        k = f"{L.Lyrics.key(st.get('text', ''))}|{st['status']}|{st.get('src', '')}|{len(st.get('raw') or '')}"
+        out = {"k": k, "st": st["status"], "src": st.get("src", ""), "via": st.get("via", ""),
+               "text": str(st.get("text", ""))[:200]}
+        if st["status"] in ("found", "instrumental") and have != k:
+            rep = L.reply_of(st)
+            out.update(st=rep["st"], ti=rep.get("ti", ""))
+            if "z" in rep:
+                out["z"] = rep["z"]
+        return out
+
     def _stats(self, data):
         """Stats tab: the table always (small, it moves), most played and top listeners only when they changed."""
         import station_stats as ss
@@ -385,7 +516,7 @@ class Remote:
         tkey = (v["all"]["tracks"], cleared)
         if self._top[0] != tkey:  # the top list is read from disk: only when a track was played or it was cleared
             self._top = (tkey, [[n, name] for n, _, name in ss.top_tracks(r.storage)])
-        lists = {"top": self._top[1], "fans": [[sl.short_time(sec), name] for name, sec in r.stats.top_listeners(20)]}
+        lists = {"top": self._top[1], "liked": [list(x) for x in r.votes.top(50)], "fans": [[sl.short_time(sec), name] for name, sec in r.stats.top_listeners(20)]}
         key = zlib.crc32(json.dumps(lists).encode("utf-8"))
         out = {"rows": [list(x) for x in ss.rows(v["run"], v["all"])], "key": key}
         if data.get("st_key") != key:
@@ -434,7 +565,8 @@ class Remote:
                 items = pl.items()
                 if pl.scanned and self._pl_want != (id(pl), pl.version):
                     self._pl_want = (id(pl), pl.version)
-                    bpm.want(items)  # length, BPM and loudness of new tracks, as the station's own tab asks
+                    # length, BPM and loudness of new tracks, as the station's own tab asks; its stat calls not in the reply
+                    threading.Thread(target=bpm.want, args=(list(items),), daemon=True).start()
                 rows = [self._pl_row(pl, bpm, p) for p in items]
                 idx = {p: i for i, p in enumerate(items)}
             blob = zlib.compress(json.dumps(rows, separators=(",", ":")).encode("utf-8"), 6)
