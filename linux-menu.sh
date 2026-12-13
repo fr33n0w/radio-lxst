@@ -1,6 +1,7 @@
 #!/bin/sh
 # Puts radio-lxst in the Linux applications menu (Mint, Ubuntu, Debian...): sh linux-menu.sh
 # sh linux-menu.sh remove   takes it away. Run it again if you move the folder.
+# venv fix by Ant9000 (https://github.com/ant9000)
 D="$(cd "$(dirname "$0")" && pwd)"
 F="$HOME/.local/share/applications/radio-lxst.desktop"
 if [ "$1" = "remove" ]; then
@@ -10,7 +11,7 @@ fi
 if [ -x "$D/radio-lxst" ]; then
     EXEC="\"$D/radio-lxst\""
 else
-    EXEC="python3 \"$D/radio_lxst_app.py\""
+    EXEC="\"$(command -v python3)\" \"$D/radio_lxst_app.py\""  # venv python too
 fi
 mkdir -p "$(dirname "$F")"
 cat > "$F" <<EOF
