@@ -5,3 +5,7 @@ remote_settings.json
 __pycache__/
 *.wav
 *.log
+custom_themes.json
+relay/
+lrctool.json
+launcher_settings.json
