@@ -18,7 +18,7 @@ Version 1.0 · [radio-lxst License](LICENSE)
 
 - **Server**: plays an existing stream (Icecast, Shoutcast, Zeno, any http audio) a folder with its subfolders (shuffle, next track, fade, crossfade, beatmix, gap removal) or a live input (mic, line in, VB-Cable, an SDR app, Loopback of what the PC plays), with volume and limiter. Many listeners at once, each on its own encrypted Reticulum Link (each one costs ~28 kbit/s of upload: set listener slots to cap it; when full, new callers get "busy"). Announces itself so players can find it.
 - **Player**: list of the stations heard on the network, a steady 3 s buffer, volume, output device, and the station's name, listeners and track during the call.
-- **Compatible**: any LXST phone (Sideband, rnphone) can listen too, it just calls the station's Call ID.
+- **Compatible**: any LXST phone (Sideband, Columba, rnphone) can listen too, it just calls the station's Call ID.
 
 ## Quickstart
 
@@ -403,9 +403,9 @@ In a terminal: `python lrctool.py list|fetch [FOLDER|PLAYLIST]` (`fetch --dry` s
 
 ## Listening with Sideband, Columba or rnphone
 
-- **Sideband**: Voice, enter the Call ID, call. Use profile **SHQ** and **half duplex**. To see the station name instead of an anonymous caller, save its LXMF address as a contact.
+- **Sideband**: Voice, enter the Call ID, call. Best profile **HQST** (High Quality Streaming) or **BLST** (Balanced Streaming), the LXST 0.6.2 streaming modes; with an older Sideband use SHQ. Use **half duplex**. To see the station name instead of an anonymous caller, save its LXMF address as a contact.
 - **Columba**: Chats > Voice > New call > Find by identity hash, paste the Call ID, Derive & look up (Search Network if it is not found), Start call. Profile MQ, HQ or SHQ.
-- **rnphone** (`pip install lxst`): type the Call ID and press Enter; Enter again hangs up.
+- **rnphone** (`pip install lxst`): type the Call ID and press Enter; Enter again hangs up. It always calls with profile MQ (stereo 24 kHz).
 - Columba: not the low bandwidth profiles (ULBW, VLBW, LBW), it expects Codec2 there and the station sends Opus only.
 
 ## Messaging the station
