@@ -5,6 +5,10 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 COMPILED = "__compiled__" in globals() or bool(getattr(sys, "frozen", False))
 VERSION = "1.0"  # the same as radio_lxst.__version__ (sync_publish checks it)
+if COMPILED and sys.platform.startswith("linux") and not os.path.isfile(sys.executable or ""):
+    sys.executable = os.path.realpath("/proc/self/exe")  # Nuitka: <dist>/python until multiprocessing is imported
+if COMPILED and sys.platform.startswith("linux"):
+    os.environ["XMODIFIERS"] = "@im=none"  # the bundled libX11 hangs on ibus XIM before Tk opens a window
 
 # name -> script and the arguments it starts with
 APPS = {

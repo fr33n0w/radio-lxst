@@ -165,7 +165,9 @@ def start_program(name):
 
 
 def terminal_name():
-    return os.path.basename(sys.executable) if launch.COMPILED else "python radio_lxst_app.py"
+    if not launch.COMPILED:
+        return "python radio_lxst_app.py"
+    return "radio-lxst.exe" if os.name == "nt" else "./radio-lxst"  # the name the user types, not the full path
 
 
 # ---------- the window ----------
