@@ -3,6 +3,13 @@
 > ## ⚠ License: source-available, not open source
 > **Use it and share it unchanged. No modified versions, forks, ports or rewrites, no sale. Unofficial builds may not call themselves radio-lxst or announce as radio-lxst stations.**
 > Read the [radio-lxst License](LICENSE) before you use the code.
+>
+> ### Why this license
+> radio-lxst is free: free to download, to use, to run a station with and to share, and the whole source is here to read. It is not proprietary and nothing is for sale. **For users nothing changes.**
+>
+> The license protects the code and the network. Unofficial clones and rewrites of Reticulum software have already caused problems on the network, and clones of radio-lxst of unclear origin, not even forked from this repository, started to appear too. Stations and players talk over a shared protocol: a modified copy under the same name can break players, mislead listeners or carry code nobody has checked.
+>
+> So changes go through this project: fixes and ideas are welcome as issues and pull requests. If you want your own modified radio, write your own and give it its own name.
 
 Internet radio over [Reticulum](https://reticulum.network). Put a web radio stream, a folder of music or a live sound card input on the air, and listeners tune in by **calling** the station, like a phone call, with [LXST](https://pypi.org/project/lxst/): from the radio-lxst player, Sideband, Columba or rnphone.
 
