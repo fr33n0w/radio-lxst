@@ -5,7 +5,8 @@
 > Read the [radio-lxst License](LICENSE) before you use the code.
 >
 > ### Why this license
-> radio-lxst is free: free to download, to use, to run a station with and to share, and the whole source is here to read. It is not proprietary and nothing is for sale. **For users nothing changes.**
+> **radio-lxst is free**: free to download, to use, to run a station with and to share, and the whole source is here to read. **It is not proprietary** and nothing is for sale. Quite the contrary: you are encouraged to participate in **THIS** project and propose your improvements, instead of creating hidden clones and not even dropping a line about them to the original author.
+**FOR USERS NOTHING CHANGES.**
 >
 > The license protects the code and the network. Unofficial clones and rewrites of Reticulum software have already caused problems on the network, and clones of radio-lxst of unclear origin, not even forked from this repository, started to appear too. Stations and players talk over a shared protocol: a modified copy under the same name can break players, mislead listeners or carry code nobody has checked.
 >
