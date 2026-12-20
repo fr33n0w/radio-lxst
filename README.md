@@ -461,6 +461,7 @@ At most 20 answers per sender per minute, one on-air message every 30 min at mos
 
 ## Changes
 
+- 1.0: Fixed audio on macOS.
 - 1.0: Source-available radio-lxst License.
 - 1.0: Cardputer ADV player firmware.
 - 1.0: Cardputer scan, LED, power save.

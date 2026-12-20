@@ -2187,7 +2187,7 @@ class LineSource:
 
     def _loop(self):
         while self.running:
-            from radio_client import AUDIO_LOCK, locked_audio
+            from radio_client import AUDIO_LOCK, locked_audio, card_block
             dev = None
             try:
                 with AUDIO_LOCK:
@@ -2202,7 +2202,7 @@ class LineSource:
                 continue
             try:
                 with locked_audio(lambda: dev.recorder(samplerate=SAMPLE_RATE, channels=min(ch, CHANNELS),
-                                                       blocksize=FRAME_SAMPLES // 4)) as rec:
+                                                       blocksize=card_block(FRAME_SAMPLES // 4))) as rec:
                     self.state = "live"
                     while self.running:
                         x = np.asarray(rec.record(numframes=FRAME_SAMPLES), dtype=np.float32)

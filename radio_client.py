@@ -134,6 +134,12 @@ def quality_key(label):
     return str(label).split(" (")[0]
 
 CARD_BUFFER_S = 0.5             # sound card buffer: covers the 150-200 ms the audio thread waits for the GIL during a stamp
+MAC_MAX_BLOCK = 512             # macOS CoreAudio refuses larger blocks
+
+
+def card_block(samples):
+    return min(samples, MAC_MAX_BLOCK) if sys.platform == "darwin" else samples
+
 CARD_KEEP_S = 30                # card left open (silent) this long after Stop
 CARD_DRY_S = 0.015              # card silent longer than this = a gap heard (counted as CARD)
 STALL_LOG_S = 0.08              # client process frozen longer than this: logged with the time
@@ -714,7 +720,7 @@ class Player:
             self.state = "no audio output"
             return
         # sound card buffer: at 20 ms a busy PC let it run dry (clicks with a full jitter buffer)
-        with locked_audio(lambda: backend.get_player(samples_per_frame=int(SAMPLE_RATE * self.card_s))) as player:
+        with locked_audio(lambda: backend.get_player(samples_per_frame=card_block(int(SAMPLE_RATE * self.card_s)))) as player:
             while True:
                 self._play(player, self._run_id)
                 # the card stays open a while: closing and opening it again soon after crashed LXST on Windows
