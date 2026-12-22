@@ -1,0 +1,69 @@
+title: "[Plugin] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share a radio-lxst plugin you made. How to write one: README, Appendix: writing a plugin.
+        To use a plugin from here: save its code as a `.py` file in the `plugins` folder (Open folder in the Plugins tab). A plugin is a Python program and runs with your rights: read it before you turn it on.
+        Your plugin stays yours, under the license you choose, and must not include code of radio-lxst. To have it included in radio-lxst, say so below: it is checked first, for security and speed, and credited to you.
+  - type: input
+    id: name
+    attributes:
+      label: Plugin name
+      placeholder: Tape echo
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Type
+      options:
+        - dsp (audio effect)
+        - vis (visualizer)
+        - general (events)
+        - art (logo and covers)
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Station
+        - Player
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What it does
+      description: Its settings too, and anything it needs (packages, programs, an account).
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: The whole .py file.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: license
+    attributes:
+      label: License
+      placeholder: MIT
+    validations:
+      required: true
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot or sound
+      description: A picture of a visualizer or a cover, a short recording of an effect (optional).
+  - type: checkboxes
+    id: include
+    attributes:
+      label: Inclusion
+      options:
+        - label: I would like it included in radio-lxst (checked first, credited to me).

@@ -1,0 +1,47 @@
+title: "[Plugin request] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Ask for a radio-lxst plugin: an audio effect, a visualizer, an action on events (track change and the like) or covers.
+        Every plugin in radio-lxst is checked before it goes online. A plugin made from a request credits who asked.
+        Made one yourself? Share it in Discussions > Plugins.
+  - type: textarea
+    id: what
+    attributes:
+      label: What it should do
+      placeholder: A tape echo on the station output, with time and feedback settings.
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Type
+      options:
+        - Audio effect
+        - Visualizer
+        - Events (track change, on air...)
+        - Logo and covers
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Station
+        - Player
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example
+      description: A link, a picture or a sound of something like it (optional).
+  - type: input
+    id: credit
+    attributes:
+      label: Name for the credit
+      description: Shown in the plugin and in the README (optional, empty = your GitHub name).
