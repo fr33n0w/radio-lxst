@@ -2,6 +2,7 @@
 radio-lxst station | remote [CALLID] | player | relay | lrctool | server OPTIONS | client OPTIONS
            rnsd | rnstatus (Reticulum's own, for a computer with no Reticulum installed)"""
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import sys
 
 import launch
@@ -9,6 +10,7 @@ import launch
 
 def main():
     launch.std_to_nul()
+    launch.std_replace()
     if os.path.isfile(os.path.join(launch.HERE, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")):
         os.environ["PATH"] = launch.HERE + os.pathsep + os.environ.get("PATH", "")  # ffmpeg put beside the exe
     args = sys.argv[1:]

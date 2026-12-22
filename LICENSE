@@ -3,15 +3,32 @@ radio-lxst License (source-available, not open source)
 Copyright (c) 2026 fr33n0w. All rights reserved, except the permissions below.
 Original project: https://github.com/fr33n0w/radio-lxst
 
+For users nothing is restricted: installing and running the Software,
+running stations, relays and players, listening and sharing official
+copies is free and stays free. The limits in section 2 are for
+developers only: distributing modified versions, forks or ports, and
+selling it. Sections 4 and 5 (no harm, no piracy, no AI training)
+apply to everyone.
+
 1. YOU MAY, free of charge:
    - download, install, run and use the Software;
    - share exact, complete and unmodified copies of it, as the author
      published them, with this license;
    - send fixes and ideas to the author on the original project
      (issues, pull requests). By sending them you let the author use them
-     in the Software under this license.
+     in the Software under this license. What is added from them is
+     credited to who made or proposed it;
+   - fork the original project on GitHub to prepare and propose changes to
+     it (pull requests), as long as the fork says it is not an official
+     release;
+   - make and share your own plugins and themes, under any license you like,
+     as long as they do not include code of the Software. You may read the
+     included ones and take ideas from them, but you must write your own
+     code; using the plugin interface (its function and setting names) is
+     fine.
 
-2. YOU MAY NOT, without written permission from the author:
+2. YOU MAY NOT, except as allowed in section 1, without written permission
+   from the author:
    - distribute modified versions of the Software, or works based on it,
      including forks, ports, rewrites and translations of its source code
      into other programming languages, made by hand or with any automated
@@ -35,17 +52,24 @@ Original project: https://github.com/fr33n0w/radio-lxst
    to the training or development of such a model or algorithm.
 
 6. Name and protocol identifiers. The name "radio-lxst", its logo and
-   its icons, and the identifiers of its own protocol between stations and
-   players (the "radiolxst.station" destination that stations announce,
-   the "radiolxst" and "radiolxst_listener" call fields and the
-   "radiolxst.admin" message field) are used by the author for official
-   releases only. Software that is not an official release of the author,
-   even when made with written permission, may not call itself
-   "radio-lxst", use its logo or icons, announce a "radiolxst.station"
-   destination, use these identifiers, or present itself as radio-lxst or
-   as an official build of it (for example in its program name, station or
-   announce names, version strings or app stores), without written
-   permission from the author.
+   its icons are used by the author for official releases only. Software
+   that is not an official release of the author, even when made with
+   written permission, may not call itself "radio-lxst", use its logo or
+   icons, or present itself as radio-lxst or as an official build of it
+   (for example in its program name, station or announce names, version
+   strings or app stores), without written permission from the author.
+
+   Interoperability is free. Any software may listen for the
+   "radiolxst.station" announces, list those stations, call them and
+   listen to them, and use the "radiolxst" and "radiolxst_listener" call
+   fields as a listener does. Reserved to official releases, unless the
+   author gives written permission, are only: announcing a
+   "radiolxst.station" destination or answering calls as a radio-lxst
+   station, and the "radiolxst.admin" message field that administers
+   stations. This permission covers only software that follows the
+   protocol as the official player does: it must not flood stations or
+   the network with calls, requests or announces, nor send malformed
+   data. Software that does may not use these identifiers at all.
 
    LXST is a separate project by Mark Qvist
    (https://github.com/markqvist/LXST), released under its own license,
@@ -56,8 +80,10 @@ Original project: https://github.com/fr33n0w/radio-lxst
    (https://github.com/markqvist/LXMF), also by Mark Qvist, are released
    under the Reticulum License.
 
-7. The Software uses third-party libraries (Reticulum, LXMF, LXST, numpy and
-   others) that keep their own licenses.
+7. The Software uses third-party software (Reticulum, LXMF, LXST and the
+   others listed in the README, section Third-party software) that keeps
+   its own licenses. Their texts are in THIRD_PARTY_LICENSES.txt of the
+   ready program.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,

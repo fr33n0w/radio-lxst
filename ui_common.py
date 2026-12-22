@@ -1,5 +1,6 @@
 # Shared look for the radio-lxst server and client windows.
 
+import sys
 import tkinter as tk
 from tkinter import ttk
 
@@ -186,8 +187,120 @@ def lcd_size(c, h=179):
 
 def lcd_scale(c):
     """After drawing a display at 100%: everything to the UI size (the fonts are already that big)."""
+    if isinstance(c, LcdCanvas):
+        return c.end()
     if SCALE != 1.0:
         c.scale("all", 0, 0, SCALE, SCALE)
+
+
+class LcdCanvas(tk.Canvas):
+    """A display painted again at every refresh with the same create_* calls, its items kept: the item a
+    function made at the same point of the last paint is reused and only what changed goes to Tk (no delete
+    and new items every 120 ms, Tk had to lay out and repaint all of them). Items not made in a paint are
+    hidden. begin() before painting, end() (from lcd_scale) after; coordinates in 100% units, grown here."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._slots = {}  # (code of the caller, kind) -> [[item, coords, options, hidden], ...]
+        self._used = {}
+        self._layer = {}
+        self._prev = None
+        self.add_tags = ()  # tags added to the items made while set (the player's track row)
+
+    def begin(self):
+        self._used = {}
+        self._layer = {}
+        self._prev = None
+
+    def end(self):
+        for key, slots in self._slots.items():
+            for s in slots[self._used.get(key, 0):]:
+                if not s[3]:
+                    super().itemconfigure(s[0], state="hidden")
+                    s[3] = True
+
+    def clear(self):
+        """Everything away (new look, new layout): the next paint makes its items again."""
+        super().delete("all")
+        self._slots, self._used, self._prev = {}, {}, None
+
+    def _item(self, kind, args, kw):
+        if len(args) == 1 and isinstance(args[0], (list, tuple)):
+            args = args[0]
+        xy = []
+        for a in args:
+            if isinstance(a, (list, tuple)):
+                xy.extend(a)
+            else:
+                xy.append(a)
+        if SCALE != 1.0:
+            xy = [v * SCALE for v in xy]
+        xy = tuple(xy)
+        if self.add_tags:
+            t = kw.get("tags", ())
+            kw["tags"] = (t,) + self.add_tags if isinstance(t, str) else tuple(t) + self.add_tags
+        if "tags" in kw and not isinstance(kw["tags"], str):
+            kw["tags"] = tuple(kw["tags"])
+        code = sys._getframe(2).f_code
+        # layer = kinds switched so far in this function: a rectangle drawn after the lines is never
+        # reused for one under them (spectrum caps over the segment gaps)
+        last, layer = self._layer.get(code, (kind, 0))
+        if last != kind:
+            layer += 1
+        self._layer[code] = (kind, layer)
+        key = (code, kind, layer)
+        n = self._used.get(key, 0)
+        self._used[key] = n + 1
+        slots = self._slots.setdefault(key, [])
+        if n < len(slots):
+            s = slots[n]
+            if set(s[2]) == set(kw):  # same options: change only what differs
+                if s[1] != xy:
+                    super().coords(s[0], *xy)
+                    s[1] = xy
+                ch = {k: v for k, v in kw.items() if s[2][k] != v}
+                if s[3]:
+                    ch["state"] = "normal"
+                    s[3] = False
+                if ch:
+                    super().itemconfigure(s[0], **ch)
+                    s[2] = kw
+                self._prev = s[0]
+                return s[0]
+            item = getattr(super(), "create_" + kind)(*xy, **kw)  # other options: made again in its place
+            super().tag_lower(item, s[0])
+            super().delete(s[0])
+            slots[n] = [item, xy, kw, False]
+        else:
+            item = getattr(super(), "create_" + kind)(*xy, **kw)
+            if self._prev is not None:  # new item: in the paint order, not on top of all
+                super().tag_raise(item, self._prev)
+            else:
+                super().tag_lower(item)
+            slots.append([item, xy, kw, False])
+        self._prev = item
+        return item
+
+    def create_line(self, *a, **kw):
+        return self._item("line", a, kw)
+
+    def create_rectangle(self, *a, **kw):
+        return self._item("rectangle", a, kw)
+
+    def create_oval(self, *a, **kw):
+        return self._item("oval", a, kw)
+
+    def create_polygon(self, *a, **kw):
+        return self._item("polygon", a, kw)
+
+    def create_arc(self, *a, **kw):
+        return self._item("arc", a, kw)
+
+    def create_text(self, *a, **kw):
+        return self._item("text", a, kw)
+
+    def create_image(self, *a, **kw):
+        return self._item("image", a, kw)
 
 
 def lcd_xy(ev):
@@ -363,8 +476,12 @@ def set_icon(root, name):
         if sys.platform == "win32":
             ico = os.path.join(d, f"{name}.ico")
             root.iconbitmap(default=ico)
-            for ms in (300, 2000):  # once the frame exists
-                root.after(ms, lambda: _win_seticon(root, ico))
+            if root.winfo_ismapped():
+                _frame_icon(root, ico)
+            else:  # the real frame exists only once mapped, late on a slow start
+                root.bind("<Map>", lambda e: e.widget is root and _frame_icon(root, ico), add="+")
+            if isinstance(root, tk.Tk):  # every window it opens later too, else the taskbar shows the exe icon
+                root.bind_class("Toplevel", "<Map>", lambda e: _toplevel_icon(e.widget, ico), add="+")
         imgs = [tk.PhotoImage(file=os.path.join(d, f"{name}-{n}.png")) for n in (256, 64, 48, 32, 16)]
         root.iconphoto(True, *imgs)
         root._icons = imgs  # Tk drops images without a Python reference
@@ -372,15 +489,35 @@ def set_icon(root, name):
         pass  # missing files or an old Tk: the default icon stays
 
 
+def _frame_icon(root, ico):
+    if not getattr(root, "_frame_icon_set", False):
+        root._frame_icon_set = True
+        for ms in (50, 2000):
+            root.after(ms, lambda: _win_seticon(root, ico))
+
+
+def _toplevel_icon(w, ico):
+    if isinstance(w, tk.Toplevel) and not getattr(w, "_icon_set", False) and not w.overrideredirect():
+        w._icon_set = True
+        w.after(50, lambda: _win_seticon(w, ico))
+
+
 def _win_seticon(root, ico):
     """Tk leaves WM_GETICON empty and the taskbar then shows python's icon: set both sizes on the real frame."""
+    try:
+        win_seticon_hwnd(int(root.wm_frame(), 16), ico)
+    except Exception:
+        pass
+
+
+def win_seticon_hwnd(hwnd, ico):
+    """Both icon sizes and the app id on a window handle (also a non-Tk window)."""
     try:
         import os
         import ctypes
         u = ctypes.windll.user32
         u.LoadImageW.restype = ctypes.c_void_p
         u.SendMessageW.argtypes = (ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p)
-        hwnd = int(root.wm_frame(), 16)
         for which, metric in ((1, 11), (0, 49)):  # ICON_BIG / SM_CXICON, ICON_SMALL / SM_CXSMICON
             n = u.GetSystemMetrics(metric)
             h = u.LoadImageW(None, ico, 1, n, n, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
@@ -805,6 +942,10 @@ class Waveform:
         self._cols = ((path, n), cols)
         return cols
 
+    def _grown(self):
+        """Changes when the data does (a file's envelope does not)."""
+        return None
+
     def draw(self, c, x0, x1, y, half, path, frac, on, mixing=False, gain=1.0, ceiling=None, marks=()):
         """Envelope centred on y between x0..x1 (half = full scale), frac = 0..1 played. gain = linear gain on
         air (volume x normalize), ceiling = limiter ceiling (linear) or None: line, and the peaks over it in
@@ -815,35 +956,48 @@ class Waveform:
             c.create_line(x0, y, x1, y, fill=LCD_DIM)
             return False
         n = max(2, int(x1 - x0) // 2)
-        pk, mn = self._columns(path, data, n)
-        pk = [min(half, max(0.5, v * gain * half)) for v in pk]
-        mn = [min(half, max(0.5, v * gain * half)) for v in mn]
-        dx = (x1 - x0) / (n - 1)
         frac = max(0.0, min(1.0, frac))
-        cut = frac * (n - 1)
-        k = int(cut)
-        base = AMBER if mixing and on else (LCD if on else LCD_DIM)
-
-        def shape(cols, i0, i1, col):
-            if i1 <= i0:
-                return
-            top = [(x0 + i * dx, y - cols[i]) for i in range(i0, i1 + 1)]
-            bot = [(x0 + i * dx, y + cols[i]) for i in range(i1, i0 - 1, -1)]
-            c.create_polygon(*[v for pt in top + bot for v in pt], fill=col, outline=col)
-
+        k = int(frac * (n - 1))
         end = min(n - 1, k + 1) if frac > 0 else 0
-        shape(pk, k, n - 1, mix_color(LCD_BG, base, 0.22 if on else 0.4))
-        shape(mn, k, n - 1, mix_color(LCD_BG, base, 0.4 if on else 0.6))
-        shape(pk, 0, end, mix_color(LCD_BG, base, 0.55))
-        shape(mn, 0, end, base)
-        if ceiling is not None and on:
-            yc = min(half, ceiling * half)
-            over = [max(yc, v) for v in pk]
-            if max(over) > yc + 0.5:  # one polygon a side: zero thick where the peaks stay under the line
-                for sgn in (-1, 1):
-                    pts = [(x0 + i * dx, y + sgn * over[i]) for i in range(n)]
-                    pts += [(x1, y + sgn * yc), (x0, y + sgn * yc)]
-                    c.create_polygon(*[v for pt in pts for v in pt], fill=AMBER, outline="")
+        yc = min(half, ceiling * half) if ceiling is not None and on else None
+        base = AMBER if mixing and on else (LCD if on else LCD_DIM)
+        dx = (x1 - x0) / (n - 1)
+        cut = frac * (n - 1)
+        key = (path, n, k, end, gain, x0, x1, y, half, yc, self._grown())
+        if getattr(self, "_geo", (None,))[0] != key:  # the shapes change when the head reaches a new column
+            pk, mn = self._columns(path, data, n)
+            pk = [min(half, max(0.5, v * gain * half)) for v in pk]
+            mn = [min(half, max(0.5, v * gain * half)) for v in mn]
+
+            def shape(cols, i0, i1):
+                if i1 <= i0:
+                    return None
+                pts = []
+                for i in range(i0, i1 + 1):
+                    pts += (x0 + i * dx, y - cols[i])
+                for i in range(i1, i0 - 1, -1):
+                    pts += (x0 + i * dx, y + cols[i])
+                return pts
+
+            over = []
+            if yc is not None:
+                ov = [max(yc, v) for v in pk]
+                if max(ov) > yc + 0.5:  # one polygon a side: zero thick where the peaks stay under the line
+                    for sgn in (-1, 1):
+                        pts = []
+                        for i in range(n):
+                            pts += (x0 + i * dx, y + sgn * ov[i])
+                        over.append(pts + [x1, y + sgn * yc, x0, y + sgn * yc])
+            self._geo = (key, (shape(pk, k, n - 1), shape(mn, k, n - 1), shape(pk, 0, end), shape(mn, 0, end)), over)
+        shapes, over = self._geo[1], self._geo[2]
+        for pts, col in zip(shapes, (mix_color(LCD_BG, base, 0.22 if on else 0.4),
+                                     mix_color(LCD_BG, base, 0.4 if on else 0.6),
+                                     mix_color(LCD_BG, base, 0.55), base)):
+            if pts:
+                c.create_polygon(pts, fill=col, outline=col)
+        if yc is not None:
+            for pts in over:
+                c.create_polygon(pts, fill=AMBER, outline="")
             line = mix_color(LCD_BG, AMBER, 0.7)
             c.create_line(x0, y - yc, x1, y - yc, fill=line, dash=(2, 2))
             c.create_line(x0, y + yc, x1, y + yc, fill=line, dash=(2, 2))
@@ -885,6 +1039,9 @@ class LiveWaveform(Waveform):
 
     def get(self, path):
         return self.data if path is not None and path == self.key else None
+
+    def _grown(self):
+        return self.last
 
     def _columns(self, path, data, n):  # data grows: no cache
         import numpy as np
@@ -1032,6 +1189,29 @@ def auto_scrollbars(box, tree):
     tree.configure(yscrollcommand=setter(sy, "right", "y"), xscrollcommand=setter(sx, "bottom", "x"))
 
 
+def tip_guard(tip, widget, still=None, drop=None, every=300):
+    """A borderless tip stays only while the pointer is on its widget (and still() says yes): a Leave can go missing
+    (keyboard window switch, tab hidden under the pointer, some Linux window managers)."""
+    def check():
+        try:
+            if not tip.winfo_exists():
+                return
+            px, py = widget.winfo_pointerxy()
+            over = widget.winfo_viewable() and widget.winfo_containing(px, py) is widget and (still is None or still(px, py))
+        except (tk.TclError, KeyError):
+            over = False
+        if over:
+            tip.after(every, check)
+        elif drop:
+            drop()
+        else:
+            try:
+                tip.destroy()
+            except tk.TclError:
+                pass
+    tip.after(every, check)
+
+
 def cell_tip(tree, col, delay=500):
     """Hover on a cut cell of col: a small box with the whole text."""
     from tkinter import font as tkfont
@@ -1078,6 +1258,10 @@ def cell_tip(tree, col, delay=500):
         tip.update_idletasks()
         px = min(tree.winfo_rootx() + max(x, 0), sw - tip.winfo_reqwidth() - 4)
         tip.geometry(f"+{max(0, px)}+{tree.winfo_rooty() + y + h + 2}")
+
+        def same_row(px, py):
+            return tree.identify_row(py - tree.winfo_rooty()) == iid
+        tip_guard(tip, tree, same_row, hide)
 
     def motion(ev):
         row = tree.identify_row(ev.y)
@@ -2381,7 +2565,8 @@ def rns_lost():
 
 
 def usage_watch(root, label):
-    """CPU and RAM of this program and its children (ffmpeg, BPM analysis) in `label` every 2 s; needs psutil."""
+    """CPU and RAM of this program and its children (ffmpeg, BPM analysis) in `label` every 2 s; needs psutil.
+    The children count with their own memory only: the libraries they load are mostly shared pages."""
     procs = {}
 
     def tick():
@@ -2394,7 +2579,7 @@ def usage_watch(root, label):
                 seen.add(p.pid)
                 try:
                     cpu += q.cpu_percent(None)
-                    ram += q.memory_info().rss
+                    ram += q.memory_info().rss if q is me else q.memory_full_info().uss
                 except psutil.Error:
                     pass
             for k in set(procs) - seen:
@@ -2466,7 +2651,7 @@ def about_tab(nb, app, current, icon=None):
     link = tk.Label(f, text=update_check.REPO_URL, bg=PANEL, fg=AMBER, font=UI_FONT, cursor="hand2")
     link.pack()
     link.bind("<Button-1>", lambda ev: webbrowser.open(update_check.REPO_URL))
-    tk.Label(f, text="Downloads (Windows, Linux, Android):", bg=PANEL, fg=DIM, font=UI_FONT).pack(pady=(10, 0))
+    tk.Label(f, text="Downloads (Windows, Linux, Android, Cardputer):", bg=PANEL, fg=DIM, font=UI_FONT).pack(pady=(10, 0))
     alink = tk.Label(f, text=update_check.ANDROID_URL, bg=PANEL, fg=AMBER, font=UI_FONT, cursor="hand2")
     alink.pack()
     alink.bind("<Button-1>", lambda ev: webbrowser.open(update_check.ANDROID_URL))
@@ -2525,6 +2710,32 @@ class LogBox:
             t.delete("1.0", "100.0")
         t.see("end")
         t.configure(state="disabled")
+
+
+def cap_entry(entry, limit=2000):
+    """Stop a very long paste from reaching a Tk Entry: a long single line can freeze the widget."""
+    def ok(proposed):
+        if len(proposed) <= limit:
+            return True
+        entry.bell()
+        _too_long_note(entry, limit)
+        entry.after_idle(lambda: entry.configure(validate="key"))  # Tk turns validation off after a reject
+        return False
+    entry.configure(validate="key", validatecommand=(entry.register(ok), "%P"))
+
+
+def _too_long_note(entry, limit):
+    """A short note inside the right end of the Entry for 3 s."""
+    old = getattr(entry, "_cap_note", None)
+    if old is not None:
+        try:
+            old.destroy()
+        except tk.TclError:
+            pass
+    note = tk.Label(entry.master, text=f"Too long, {limit} characters max", bg=PANEL, fg=RED, font=UI_FONT)
+    note.place(in_=entry, relx=1.0, rely=0.5, x=-4, anchor="e")
+    entry._cap_note = note
+    note.after(3000, lambda: note.winfo_exists() and note.destroy())
 
 
 class CommandList:
@@ -3606,6 +3817,7 @@ def tooltip(widget, text, delay=500):
         x = widget.winfo_rootx()
         x = max(0, min(x, widget.winfo_screenwidth() - win.winfo_reqwidth() - 4))
         win.wm_geometry(f"+{x}+{widget.winfo_rooty() + widget.winfo_height() + 4}")
+        tip_guard(win, widget, drop=hide)
 
     def enter(_=None):
         hide()

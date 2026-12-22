@@ -6,7 +6,7 @@ import time
 import urllib.request
 
 REPO_URL = "https://github.com/fr33n0w/radio-lxst"
-ANDROID_URL = REPO_URL + "/releases/latest"  # downloads: Windows, Linux and Android (APK) in each release
+ANDROID_URL = REPO_URL + "/releases/latest"  # downloads: Windows, Linux, Android (APK) and Cardputer in each release
 LICENSE_URL = REPO_URL + "/blob/main/LICENSE"
 VERSION_URL = "https://raw.githubusercontent.com/fr33n0w/radio-lxst/main/radio_lxst.py"
 CHECK_EVERY = 12 * 3600

@@ -2,6 +2,7 @@
 Onset envelope (spectral flux) -> autocorrelation for a first guess -> fine search with a comb over the
 whole excerpt, which also gives where the beats fall. Made for steady tempos (house, techno, pop)."""
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import re
 import sys
 import json

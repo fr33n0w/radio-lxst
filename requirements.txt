@@ -4,3 +4,4 @@ lxst>=0.6.2
 numpy
 psutil
 cbor2
+pyglet

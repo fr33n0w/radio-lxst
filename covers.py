@@ -3,7 +3,9 @@
 import hashlib
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import zlib
 from collections import OrderedDict
@@ -75,7 +77,7 @@ def load(path, px, fit="cover", animated=False):
 
 
 def find_cover(track, storage, default="", hidden=False):
-    """The picture of a track: user's covers/tracks, covers/folders, the art inside the file, cover.jpg beside it,
+    """The picture of a track: user's covers/tracks, the art inside the file, covers/folders, cover.jpg beside it,
     the default cover. Hidden titles: folder pictures and the default only (a track's own picture may tell it)."""
     stem = os.path.splitext(os.path.basename(track))[0]
     folder = os.path.basename(os.path.dirname(track))
@@ -86,24 +88,43 @@ def find_cover(track, storage, default="", hidden=False):
 
 
 def _find_cover(track, storage, stem, folder, hidden):
-    for sub, name in ((("folders", folder),) if hidden else (("tracks", stem), ("folders", folder))):
-        d = os.path.join(storage, "covers", sub)
+    def own(sub, name):
         for ext in IMAGE_EXT:
-            p = os.path.join(d, name + ext)
+            p = os.path.join(storage, "covers", sub, name + ext)
             if os.path.isfile(p):
                 return p
-    if not hidden and has_art(track):
-        return track
+        return None
+    p = None if hidden else own("tracks", stem) or (track if has_art(track) else None)  # the track's own first
+    p = p or own("folders", folder)
+    if p:
+        return p
     try:
         here = os.listdir(os.path.dirname(track))
     except OSError:
-        return None
+        here = []
     pics = {f.lower(): f for f in here if f.lower().endswith(IMAGE_EXT) and not f.startswith("._")}
     for n in FOLDER_NAMES:
         for ext in IMAGE_EXT:
             if n + ext in pics:
                 return os.path.join(os.path.dirname(track), pics[n + ext])
-    return None
+    # covers the art plugin drew and saved (Fill tracks without cover): under every real picture
+    return own(os.path.join("filled", "tracks"), stem) or own(os.path.join("filled", "folders"), folder)
+
+
+def save_filled(storage, scope, name, img):
+    """A drawn cover (uint8 (h, w, 3)) kept as storage/covers/filled/<tracks|folders>/<name>.png, if none yet."""
+    d = os.path.join(storage, "covers", "filled", scope + "s")
+    dst = os.path.join(d, name + ".png")
+    if not name or os.path.isfile(dst):
+        return None
+    import station_art  # PNG writer (station_art imports this module)
+    tmp_dir = os.path.join(storage, "covers", "filled", ".tmp")
+    os.makedirs(d, exist_ok=True)
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp = os.path.join(tmp_dir, f"{os.getpid()}_{threading.get_ident()}.png")
+    station_art.save_png(img, tmp)
+    os.replace(tmp, dst)  # whole or nothing: a half file is never read as a cover
+    return dst
 
 
 def has_art(path):
@@ -348,6 +369,133 @@ def missing_cover(px=COVER_PX):
     return [(img, 0)]
 
 
+# ---------- text for art plugins
+
+FONT_FILE = os.path.join(HERE, "fonts", "DejaVuSansMono.ttf")
+
+
+def _wrap(text, cols):
+    lines, cur = [], ""
+    for wd in text.split():
+        while len(wd) > cols:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            lines.append(wd[:cols])
+            wd = wd[cols:]
+        if cur and len(cur) + 1 + len(wd) > cols:
+            lines.append(cur)
+            cur = wd
+        else:
+            cur = f"{cur} {wd}" if cur else wd
+    return lines + [cur] if cur else lines
+
+
+def _hex(c):
+    c = np.clip(np.asarray(c, np.float32), 0, 255).astype(int)
+    return "0x%02x%02x%02x" % tuple(c[:3])
+
+
+def _drawtext(img, lines, fs, y0, colour, shadow, font, outline=False):
+    h, w = img.shape[:2]
+    tmp = tempfile.mkdtemp(prefix="rlx_text_")
+    try:
+        fp = "'" + font.replace("\\", "/").replace(":", "\\:").replace("'", "") + "'"
+        parts = []
+        for i, line in enumerate(lines):
+            tf = os.path.join(tmp, f"{i}.txt")
+            with open(tf, "w", encoding="utf-8") as f:
+                f.write(line)
+            sh = max(1, fs // 14)
+            parts.append(f"drawtext=fontfile={fp}:textfile='{i}.txt':expansion=none:fontsize={fs}:fontcolor={_hex(colour)}"
+                         f":x=(w-text_w)/2:y={int(y0 + i * fs * 1.15)}"
+                         + (f":shadowcolor=black@0.6:shadowx={sh}:shadowy={sh}" if shadow else "")
+                         + (f":borderw={sh}:bordercolor={'black' if np.mean(colour) > 127 else 'white'}@0.45" if outline else ""))
+        r = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                            "-s", f"{w}x{h}", "-i", "-", "-vf", ",".join(parts), "-f", "rawvideo", "-pix_fmt", "rgb24",
+                            "-"], input=np.ascontiguousarray(img, np.uint8).tobytes(), capture_output=True,
+                           timeout=20, cwd=tmp, creationflags=NO_WINDOW)
+        if len(r.stdout) != w * h * 3:
+            return None
+        return np.frombuffer(r.stdout, np.uint8).reshape(h, w, 3).copy()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _layout(h, w, text, size, y, lines, width, font):
+    """("ttf" or "pixel", lines, letter size, top y, box (x0, y0, x1, y1)) of a text as draw_text puts it."""
+    if font != "pixel":
+        f = size * h / w  # letter height as a share of the width: lines break the same at every size
+        while True:
+            ls = _wrap(text, max(1, int(width / (f * 0.6))))
+            if len(ls) <= lines or f * w <= 6:
+                break
+            f *= 0.85
+        fs = max(6, int(round(f * w)))
+        ls = ls[:lines]
+        block = fs * (1.15 * (len(ls) - 1) + 1)
+        y0 = max(0, min(h - block, h * y - block / 2))
+        tw = max(len(x) for x in ls) * fs * 0.602
+        return "ttf", ls, fs, y0, ((w - tw) / 2, y0, (w + tw) / 2, y0 + block)
+    k = max(1, int(h * size / 9))
+    while True:
+        ls = _text_lines(text, max(1, int(w * width - 4) // (6 * k)))
+        if len(ls) <= lines or k == 1:
+            break
+        k -= 1
+    ls = ls[:lines]
+    block = len(ls) * 9 * k - 2 * k
+    y0 = int(max(0, min(h - block, h * y - block / 2)))
+    tw = max(len(x) for x in ls) * 6 * k - k
+    return "pixel", ls, k, y0, ((w - tw) / 2, y0, (w + tw) / 2, y0 + block)
+
+
+def text_box(img, text, size=0.12, y=0.5, font="", lines=3, width=0.9):
+    """Art plugins: (x0, y0, x1, y1) in pixels of the text draw_text would write with the same values (a frame
+    around it is drawn first); None for no text."""
+    text = " ".join(str(text or "").split())
+    if not text:
+        return None
+    h, w = np.shape(img)[:2]
+    return _layout(h, w, text, size, y, lines, width, font)[4]
+
+
+def draw_text(img, text, size=0.12, y=0.5, colour=(255, 255, 255), shadow=True, font="", lines=3, outline=False,
+              width=0.9):
+    """Art plugins: text centred on a picture (uint8 (h, w, 3)), wrapped on up to `lines` lines in `width` of the
+    picture, smaller when needed. size = letter height / picture height, y = middle of the text (0 top, 1 bottom).
+    font: "" = DejaVu Sans Mono, a .ttf/.otf file, or "pixel" for the pixel letters of the logo. outline: a thin edge
+    in the opposite colour, readable on any ground. Gives the new picture."""
+    img = np.ascontiguousarray(np.clip(img, 0, 255).astype(np.uint8))
+    text = " ".join(str(text or "").split())
+    if not text:
+        return img
+    h, w = img.shape[:2]
+    if font != "pixel":
+        _, ls, fs, y0, _ = _layout(h, w, text, size, y, lines, width, font)
+        f = font if font and os.path.isfile(font) else FONT_FILE
+        out = _drawtext(img, ls, fs, y0, colour, shadow, f, outline)
+        if out is not None:
+            return out
+    _, ls, k, y0, _ = _layout(h, w, text, size, y, lines, width, "pixel")  # also when ffmpeg cannot draw text
+    mask = np.zeros((h, w, 3), np.float32)
+    _draw_text(mask, ls, y0, k, np.array([1.0, 1.0, 1.0]))
+    on = mask[..., 0] > 0
+    if outline:
+        edge = np.zeros_like(on)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            edge |= np.roll(np.roll(on, dy, 0), dx, 1)
+        edge &= ~on
+        img[edge] = (img[edge] * 0.5 + (0 if np.mean(colour) > 127 else 127)).astype(np.uint8)
+    if shadow:
+        sh = np.roll(np.roll(on, k, 0), k, 1)
+        img[sh & ~on] = (img[sh & ~on] * 0.4).astype(np.uint8)
+    img[on] = np.clip(np.asarray(colour), 0, 255).astype(np.uint8)[:3]
+    return img
+
+
 # ---------- packing for the network
 
 def _quantize(arr):
@@ -401,6 +549,38 @@ def pic_hash(d):
     return hashlib.sha256(d["f"] + (d.get("p") or b"") + repr((d["w"], d["h"], d["ms"])).encode()).hexdigest()[:16]
 
 
+def mini(d, px):
+    """A picture for small players: first frame, px x px, 16 colours, 4 bits a pixel (high nibble first)
+    -> {"w", "h", "p": 48 bytes palette, "f": pixels}; None if broken."""
+    frames = unpack(d)
+    if not frames:
+        return None
+    a = frames[0][0].astype(np.float32)
+    h, w = a.shape[:2]
+    ys, xs = (np.arange(px + 1) * h) // px, (np.arange(px + 1) * w) // px
+    out = np.empty((px, px, 3), np.float32)
+    for i in range(px):  # box average: each small pixel is the mean of its area
+        band = a[ys[i]:max(ys[i + 1], ys[i] + 1)].mean(axis=0)
+        for j in range(px):
+            out[i, j] = band[xs[j]:max(xs[j + 1], xs[j] + 1)].mean(axis=0)
+    pix = out.reshape(-1, 3)
+    k = min(16, len(np.unique(pix.round(), axis=0)))
+    order = np.argsort(pix @ np.array([0.299, 0.587, 0.114], np.float32))
+    cent = pix[order[np.linspace(0, len(pix) - 1, k).astype(int)]].copy()
+    for _ in range(10):  # k-means from the brightness spread
+        idx = ((pix[:, None, :] - cent[None]) ** 2).sum(2).argmin(1)
+        for c in range(k):
+            m = idx == c
+            if m.any():
+                cent[c] = pix[m].mean(axis=0)
+    idx = ((pix[:, None, :] - cent[None]) ** 2).sum(2).argmin(1).astype(np.uint8)
+    pal = np.zeros((16, 3), np.uint8)
+    pal[:k] = np.clip(cent.round(), 0, 255).astype(np.uint8)
+    if len(idx) % 2:
+        idx = np.append(idx, np.uint8(0))
+    return {"w": px, "h": px, "p": pal.tobytes(), "f": ((idx[0::2] << 4) | idx[1::2]).astype(np.uint8).tobytes()}
+
+
 def to_ppm(frame, px=None):
     """uint8 frame -> PPM bytes for Tk PhotoImage, scaled to px by nearest pixel (the pixels stay sharp)."""
     if px and px != frame.shape[0]:
@@ -427,6 +607,7 @@ class Covers:
         self.hd_pics = OrderedDict()  # hash of the small one -> packed big one
         self.hd_busy = set()
         self.hd_fail = set()
+        self.art = None  # plugins.Host: an art plugin draws what has no picture
         os.makedirs(os.path.join(storage, "covers", "tracks"), exist_ok=True)
         os.makedirs(os.path.join(storage, "covers", "folders"), exist_ok=True)
         os.makedirs(os.path.join(storage, "covers", "station"), exist_ok=True)
@@ -434,6 +615,11 @@ class Covers:
     def get(self, h):
         with self.lock:
             return self.pics.get(h)
+
+    def forget(self):
+        """Pictures changed on disk: every logo and cover is looked up again (made ones stay for players)."""
+        with self.lock:
+            self.made = {k: v for k, v in self.made.items() if k in self.busy}
 
     def _store(self, key, frames, make=None):
         d = pack(frames)
@@ -482,25 +668,33 @@ class Covers:
             mt = os.path.getmtime(path) if path else 0
         except OSError:
             mt = 0
-        key = ("logo", path, effect, mt, "" if path else (name or ""))
+        every = bool(self.art and self.art.art_every())
+        art = self.art.art_sig("logo") if self.art and (not path or every) else None
+        key = ("logo", path, effect, mt, "" if path and not art else (name or ""), art)
 
         def make(px=LOGO_PX):
-            src = load(path, px, "fit", animated=True) if path else []
-            if path and not src:
-                self.log(f"Logo: could not read {path}, the name is shown instead")
+            def drawn():
+                pic = self.art.art_draw("logo", name or "radio-lxst", px)
+                return [(pic, 0)] if pic is not None else []
+            src = drawn() if art and every else []  # the plugin over the station's own picture too
+            if not src and path:
+                src = load(path, px, "fit", animated=True)
+                if not src:
+                    self.log(f"Logo: could not read {path}, the name is shown instead")
+            if not src and art and not every:
+                src = drawn()
             return render(src or generic_logo(name, LOGO_PX), effect)  # pixel letters: same at every size
         h = self._want(key, make) or None
         if h:
             self.hd(h)  # the big logo made ahead: the zoom window gets it at once
         return h
 
-    def cover(self, track, effect, default="", hidden=False):
-        """Hash of a track's cover (or the grey record), None while making it. Hidden titles: folder or default
-        cover only, nothing (logo alone) without one."""
+    def cover(self, track, effect, default="", hidden=False, station=""):
+        """Hash of a track's cover (or the grey record), None while making it. Hidden titles: folder, filled or
+        default cover only (never the track's real one), nothing (logo alone) without one."""
         if not track:
             return None
-        if hidden:  # same folder, same picture: one key per folder, not per track
-            track = os.path.join(os.path.dirname(track), "")
+        art = self.art.art_sig("cover") if self.art else None
         mt = []  # a picture added or changed is seen at the next track
         for p in (default, os.path.dirname(track), os.path.join(self.storage, "covers", "folders"),
                   os.path.join(self.storage, "covers", "tracks")):
@@ -508,15 +702,50 @@ class Covers:
                 mt.append(os.path.getmtime(p) if p else 0)
             except OSError:
                 mt.append(0)
-        key = ("cover", track, effect, tuple(mt), (default, hidden))
+        every = bool(art and self.art.art_every())
+        key = ("cover", track, effect, tuple(mt), (default, hidden), art, station if art else "")
+
+        stem = os.path.splitext(os.path.basename(track))[0]
+        # id: the track, for a drawn picture of its own (it says nothing of the title)
+        info = {"station": station, "folder": os.path.basename(os.path.dirname(track)), "title": "" if hidden else stem,
+                "path": "" if hidden else track, "id": stem}
 
         def make(px=COVER_PX):
-            p = find_cover(track, self.storage, default, hidden)
-            src = load(p, px, "cover") if p else []
+            def drawn():
+                pic = self.art.art_draw("cover", info, px)
+                return [(pic, 0)] if pic is not None else []
+            # order: plugin (Every picture), the track's own picture (then filled ones), plugin, default cover, grey record
+            src = drawn() if every else []
+            if not src:
+                p = find_cover(track, self.storage, "", hidden)
+                src = load(p, px, "cover") if p else []
+            if not src and art and not every:
+                src = drawn()
+                if src:
+                    self._fill(info)
+            if not src and default and os.path.isfile(default):
+                src = load(default, px, "cover")
             if hidden and not src:
                 return []
             return render(src or missing_cover(px), effect)
-        return self._want(key, make) or None
+        h = self._want(key, make) or None
+        if h:
+            self.hd(h)  # made ahead, once per picture: the zoom window gets it at once
+        return h
+
+    def _fill(self, info):
+        """Fill tracks without cover: the cover drawn big and saved for the track or its folder, once."""
+        scope = self.art.art_fill(info)
+        name = info["id"] if scope == "track" else info["folder"]
+        if not scope or os.path.isfile(os.path.join(self.storage, "covers", "filled", scope + "s", name + ".png")):
+            return
+        try:
+            pic = self.art.art_draw("cover", info, HD_PX)
+            p = save_filled(self.storage, scope, name, (pic * 255 + 0.5).astype(np.uint8)) if pic is not None else None
+            if p:
+                self.log(f"Cover: filled {os.path.relpath(p, self.storage)}")
+        except Exception as e:
+            self.log(f"Cover fill: {type(e).__name__}: {e}")
 
     def hd(self, h):
         """The big version (HD_PX) of a picture made here, by the small one's hash; None while making it."""

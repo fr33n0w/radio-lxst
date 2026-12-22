@@ -10,6 +10,7 @@
 import argparse
 import json
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import re
 import subprocess
 import sys
@@ -20,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import lyrics as L  # noqa: E402
 
-VERSION = "1.0"
+VERSION = "1.1"
 SETTINGS = os.path.join(HERE, "lrctool.json")
 STATION = os.path.join(HERE, "settings.json")
 NO_CONSOLE = 0x00000008 if sys.platform == "win32" else 0  # DETACHED_PROCESS: no conhost per ffmpeg

@@ -153,6 +153,35 @@ def plain_of(text):
     return [l.rstrip() for l in str(text or "").splitlines() if not re.match(r"^\[[a-z]+:.*\]$", l.strip(), re.I)]
 
 
+def _is_cjk(c):
+    o = ord(c)
+    return 0x2E80 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0xF900 <= o <= 0xFAFF or 0xFF00 <= o <= 0xFFEF
+
+
+def fix_mojibake(text):
+    """Latin text once read as GBK / Big5 / Shift-JIS / Korean ("podr韆" = "podría"): each accented letter ate the
+    letter after it. Only a few such signs inside Latin words are mended; real CJK text is never touched."""
+    if not text:
+        return text
+    cjk = [i for i, c in enumerate(text) if _is_cjk(c)]
+    if not cjk:
+        return text
+    if sum(1 for c in text if c.isascii() and c.isalpha()) < 20 * len(cjk):
+        return text
+    if any(not (i and text[i - 1].isascii() and text[i - 1].isalpha()) for i in cjk):
+        return text
+    for codec in ("gbk", "big5", "shift_jis", "cp949"):
+        try:
+            pairs = {i: text[i].encode(codec) for i in cjk}
+            # each one = an accented letter (0xC0-0xFF in cp1252, not x or ÷) and the ASCII letter it swallowed
+            if all(len(b) == 2 and b[0] >= 0xC0 and b[0] not in (0xD7, 0xF7) and chr(b[1]).isascii()
+                   and chr(b[1]).isalpha() for b in pairs.values()):
+                return "".join(pairs[i].decode("cp1252") if i in pairs else c for i, c in enumerate(text))
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+    return text
+
+
 def line_at(synced, pos):
     """Index of the line sung at pos, -1 before the first."""
     return bisect.bisect_right([t for t, _ in synced], pos) - 1
@@ -248,7 +277,7 @@ def sidecar(path):
     for ext in (".lrc", ".LRC", ".txt", ".TXT"):
         try:
             with open(stem + ext, encoding="utf-8-sig", errors="replace") as f:
-                return f.read(200_000)
+                return fix_mojibake(f.read(200_000))
         except OSError:
             continue
     return None
@@ -313,7 +342,7 @@ def state_of_reply(r, text):
         return None
     try:
         d = zlib.decompressobj()
-        raw = d.decompress(r["z"], 300_000).decode("utf-8", "replace")
+        raw = fix_mojibake(d.decompress(r["z"], 300_000).decode("utf-8", "replace"))
     except zlib.error:
         return None
     if not raw.strip():
@@ -563,7 +592,7 @@ class Lyrics:
             if ext.lower() in (".lrc", ".txt") and norm(stem) in want:
                 try:
                     with open(os.path.join(self.user_dir, n), encoding="utf-8-sig", errors="replace") as f:
-                        body = f.read()
+                        body = fix_mojibake(f.read())
                 except OSError:
                     continue
                 return {"status": "found", "text": text, "title": stem, "src": "your file", "raw": body,
@@ -584,9 +613,10 @@ class Lyrics:
         title = " - ".join(x for x in (entry.get("artist"), entry.get("title")) if x)
         if entry.get("instrumental") and not (entry.get("synced") or entry.get("plain")):
             return {"status": "instrumental", "text": text, "title": title, "src": "LRCLIB", "at": time.time()}
-        shape = lyric_shape(parse_lrc(entry.get("synced")), plain_of(entry.get("plain") or entry.get("synced")))
+        synced, plain = fix_mojibake(entry.get("synced") or ""), fix_mojibake(entry.get("plain") or "")
+        shape = lyric_shape(parse_lrc(synced), plain_of(plain or synced))
         return {"status": "found", "text": text, "title": title, "src": "LRCLIB" + (", chosen" if entry.get("pinned") else ""),
-                "raw": entry.get("synced") or entry.get("plain") or "",
+                "raw": synced or plain,
                 **shape, "at": time.time()}
 
     def _load(self, k):

@@ -38,7 +38,7 @@ PL_PATCH_MAX = 200    # analysis results sent as changed rows, more = the whole 
 CHAT_FIRST = 150      # chat lines a remote gets when it opens the tab
 INPUT_KEYS = ("mode", "url", "folder", "input_device", "shuffle", "fade_on", "fade_s", "mix_on", "mix_s",
               "trim_silence", "beat_on", "beat_n", "loop_out", "loop_in", "loop_n", "loop_times",
-              "jingle_on", "jingle_folder", "jingle_every", "jingle_order", "jingle_show", "jingle_min")
+              "jingle_on", "jingle_folder", "jingle_every", "jingle_order", "jingle_show", "jingle_min", "jingle_fade")
 
 def order_key(items):
     """Fingerprint of the track order: a remote's track numbers are valid only for the order it saw."""
@@ -344,6 +344,10 @@ class Remote:
         lx, err = self._who(remote_identity)
         if err:
             return err
+        return self.web_ctl(link_id, f"remote {sl.who(bytes.fromhex(lx))}", data)
+
+    def web_ctl(self, key, who, data, local=False):
+        """A command from a window already checked (Link admin or web login), run in its queue."""
         order = None
         if isinstance(data, dict):  # {"line", "order"}: track numbers of the order the remote saw
             data, order = data.get("line"), data.get("order")
@@ -356,11 +360,11 @@ class Remote:
             self.next_id += 1
             cid = self.next_id
         with self.lock:
-            q = self.queues.get(link_id)
+            q = self.queues.get(key)
             if q is None:
-                q = self.queues[link_id] = __import__("queue").Queue()
-                threading.Thread(target=self._worker, args=(link_id, q), daemon=True).start()
-            q.put((cid, line, lx, order))
+                q = self.queues[key] = __import__("queue").Queue()
+                threading.Thread(target=self._worker, args=(key, q), daemon=True).start()
+            q.put((cid, line, who, order, local))
         return {"id": cid}
 
     def _worker(self, link_id, q):
@@ -368,21 +372,21 @@ class Remote:
         import queue
         while True:
             try:
-                cid, line, lx, order = q.get(timeout=60)
+                cid, line, who, order, local = q.get(timeout=60)
             except queue.Empty:
                 with self.lock:
                     if q.empty():
                         self.queues.pop(link_id, None)
                         return
                 continue
-            self._exec(link_id, cid, line, lx, order)
+            self._exec(link_id, cid, line, who, order, local)
 
-    def _exec(self, link_id, cid, line, lx, order=None):
+    def _exec(self, link_id, cid, line, who, order=None, local=False):
         try:
             pl = self.st.playlist() if order is not None else None
             if pl is not None and order_key(pl.items()) != order:
                 raise RuntimeError("the list changed meanwhile, try again")
-            out, ok = self.run(line, f"remote {sl.who(bytes.fromhex(lx))}"), True
+            out, ok = (self.run(line, who, local=True) if local else self.run(line, who)), True
         except Exception as e:
             msg = str(e).split("\n")
             out, ok = msg, False
@@ -394,10 +398,14 @@ class Remote:
         lx, err = self._who(remote_identity)
         if err:
             return err
+        return self.web_state(link_id, sl.who(bytes.fromhex(lx)), data)
+
+    def web_state(self, link_id, name, data):
+        """The display state for a window already checked (Link admin or web login)."""
         data = data if isinstance(data, dict) else {}
         now = time.time()
         if link_id not in self.seen:
-            RNS.log(f"Remote control: {sl.who(bytes.fromhex(lx))} connected", RNS.LOG_NOTICE)
+            RNS.log(f"Remote control: {name} connected", RNS.LOG_NOTICE)
         self.seen[link_id] = now
         for k in [k for k, t in self.seen.items() if now - t > 30]:
             self.seen.pop(k, None)
@@ -481,6 +489,12 @@ class Remote:
             out["rep"] = {"key": key, "custom": sorted(saved)}
             if data.get("rep_key") != key:
                 out["rep"]["texts"] = texts
+        elif data.get("tab") == "schedule":
+            out["sch"] = self._schedule(data)
+        elif data.get("tab") == "social":
+            out["soc"] = self._social(data)
+        elif data.get("tab") == "plugins":
+            out["plg"] = self._plugins(data)
         elif data.get("tab") == "settings":
             out["set"] = {"s": {k: st.s.get(k) for k in SET_KEYS},
                           "ids": {"cid": r.identity_hash, "dest": r.dest.hash.hex(),
@@ -522,6 +536,51 @@ class Remote:
         if data.get("st_key") != key:
             out.update(lists)
         return out
+
+    def _schedule(self, data):
+        """Schedule tab: what is on / next always, the shows only when they changed."""
+        sc = self.st.schedule
+        out = {"status": sc.status(), "ver": sc.version}
+        if data.get("sc_ver") != sc.version:
+            with sc.lock:
+                out["entries"] = [dict(e) for e in sc.entries]
+        return out
+
+    def _social(self, data):
+        """Social tab: comments only when a new one came or one went, likes and hearts only when they changed."""
+        r = self.radio
+        out = {"on": bool(r.accept_comments), "ck": r.comments.newest()}
+        if data.get("cm_key") != out["ck"]:
+            out["cm"] = r.comments.latest(200)[::-1]
+        lists = {"lk": [list(x) for x in r.votes.top(100)], "hc": [list(x) for x in r.hearts.names()[:500]]}
+        out["sk"] = zlib.crc32(json.dumps(lists).encode("utf-8"))
+        if data.get("so_key") != out["sk"]:
+            out.update(lists)
+        return out
+
+    def _plugins(self, data):
+        """Plugins tab: the rows only when they changed, the ms of the audio ones always."""
+        h = self.radio.plugins
+        if h is None:
+            return {"none": True}
+        rows = h.state()
+        ms = {r["file"]: r.pop("ms") for r in rows}
+        key = zlib.crc32(json.dumps(rows, sort_keys=True, default=str).encode("utf-8"))
+        out = {"key": key, "ms": ms, "folder": h.folder}
+        if data.get("pg_key") != key:
+            out["rows"] = rows
+        return out
+
+    def _checks(self, pl, idx):
+        """Check files: broken tracks by index and the check running, worked out again only on a change."""
+        import filecheck
+        c = filecheck.for_storage(self.radio.storage)
+        # while checking: again every 3 s at most (each result moves the version, each look stats every file)
+        key = (id(pl), pl.version, int(time.monotonic() // 3) if c.running() else c.version)
+        if getattr(self, "_ck", (None,))[0] != key:
+            bad = sorted(i for p, i in idx.items() if c.broken(p))
+            self._ck = (key, bad, zlib.crc32(json.dumps(bad).encode("utf-8")))
+        return c, self._ck[1], self._ck[2]
 
     def _page(self):
         """NomadNet tab: page settings, node state, the interfaces of the RNS config (read every 10 s)."""
@@ -579,6 +638,11 @@ class Remote:
         out = {"key": key, "order": order, "air": idx.get(air, -1), "mixing": [idx[p] for p in mixing if p in idx],
                "on": bool(r.on_air and getattr(r.source, "playlist", None) is pl), "scanned": pl.scanned,
                "folders": nf, "bpm_left": bpm.pending(), "n": len(idx), "build_ms": round(build_ms, 1)}
+        c, bad, bk = self._checks(pl, idx)
+        out["check"] = [c.done, c.total] if c.running() else None
+        out["bk"] = bk
+        if data.get("bad_key") != bk:  # broken tracks only when they changed
+            out["bad"] = bad
         jgs, jk = self._pl_jingles(pl, src if r.on_air else None)
         out["jk"] = jk
         if data.get("jg_key") != jk:  # jingle rows only when they changed

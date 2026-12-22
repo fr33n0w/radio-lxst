@@ -1,6 +1,7 @@
 # LXMF side of the radio-lxst client: sends the station commands (help, status, subscribe...) and shows the replies.
 
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import sys
 import json
 import time

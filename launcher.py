@@ -2,6 +2,7 @@
 Each program runs in its own process: station, player, relay... can be open together."""
 import json
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import queue
 import re
 import shutil
@@ -22,7 +23,7 @@ PROGRAMS = (  # name, icon, title, what it does
     ("relay", "relay", "Relay", "Rebroadcast another station"),
     ("lrctool", "lrctool", "Lyrics tool", "Download and sync lyrics"),
 )
-BACKBONE = ("RMAP World", "rmap.world", 4242)  # the hub offered by default
+BACKBONE = ("RMAP World", "rmap.world", 4242)  # the backbone node offered by default
 
 
 # ---------- checks (no Tk here: they run in a thread) ----------
@@ -111,11 +112,13 @@ def shared_running(st):
         return False
 
 
+TCP_TYPE = "BackboneInterface" if sys.platform.startswith("linux") else "TCPClientInterface"  # Backbone: Linux only
+
+
 def iface_block(kind, name, host="", port=4242):
     if kind == "auto":
         return [f"  [[{name}]]", "    type = AutoInterface", "    enabled = yes", ""]
-    t = "BackboneInterface" if sys.platform.startswith("linux") else "TCPClientInterface"  # Backbone: Linux only
-    return [f"  [[{name}]]", f"    type = {t}", "    enabled = yes", f"    target_host = {host}",
+    return [f"  [[{name}]]", f"    type = {TCP_TYPE}", "    enabled = yes", f"    target_host = {host}",
             f"    target_port = {int(port)}", ""]
 
 
@@ -346,10 +349,10 @@ def main(args=()):
 
     def add_backbone():
         win = tk.Toplevel(root, bg=U.BG)
-        win.title("Internet hub")
+        win.title("Backbone")
         win.transient(root)
         win.resizable(False, False)
-        wrap(label(win, "Connect to an internet hub. rmap.world is public.",
+        wrap(label(win, f"Connect to a Reticulum node on the internet ({TCP_TYPE}). rmap.world is public.",
                    U.DIM)).grid(row=0, column=0, columnspan=2, sticky="we", padx=12, pady=(12, 6))
         vals = []
         for r, (k, v) in enumerate((("Name", BACKBONE[0]), ("Address", BACKBONE[1]), ("Port", str(BACKBONE[2]))), 1):
@@ -407,7 +410,7 @@ def main(args=()):
                 return
         open_file(rn_state["path"])
 
-    for text, fn in (("Add internet hub", add_backbone), ("Add local network", add_local),
+    for text, fn in (("Add backbone", add_backbone), ("Add local network", add_local),
                      ("Open config", open_config), ("Check again", check_rns)):
         ttk.Button(rn_btns, text=text, command=fn).pack(side="left", padx=(0, 8))
 

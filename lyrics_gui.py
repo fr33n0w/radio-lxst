@@ -234,11 +234,12 @@ class LyricsUI:
         tips = {"lyr_win": "Lyrics in a window", "lyr_minus": "Sync: lines 0.5 s later",
                 "lyr_zero": "Sync: back in time (0)", "lyr_plus": "Sync: lines 0.5 s sooner"}
         for t, text in tips.items():
-            canvas.tag_bind(t, "<Enter>", lambda ev, text=text: self._tip_show(canvas, ev, text))
+            canvas.tag_bind(t, "<Enter>", lambda ev, t=t, text=text: self._tip_show(canvas, ev, text, t))
             canvas.tag_bind(t, "<Leave>", lambda ev: self._tip_hide(canvas))
+        canvas.bind("<Leave>", lambda ev: self._tip_drop(canvas), add="+")
         canvas.bind("<Button-3>", self._band_menu, add="+")
 
-    def _tip_show(self, canvas, ev, text):
+    def _tip_show(self, canvas, ev, text, tag):
         # the display is drawn again every refresh: Leave and Enter come in pairs, the tip stays
         job = getattr(self, "_tip_job", None)
         if job:
@@ -256,6 +257,12 @@ class LyricsUI:
         tip.update_idletasks()
         x = min(ev.x_root + 12, canvas.winfo_screenwidth() - tip.winfo_reqwidth() - 4)
         tip.wm_geometry(f"+{x}+{ev.y_root + 18}")
+
+        # the buttons are drawn again on every refresh: their Leave can go missing
+        def on_button(px, py):
+            x, y = px - canvas.winfo_rootx(), py - canvas.winfo_rooty()
+            return any(tag in canvas.gettags(i) for i in canvas.find_overlapping(x, y, x, y))
+        ui_common.tip_guard(tip, canvas, on_button, lambda: self._tip_drop(canvas))
 
     def _tip_hide(self, canvas):
         if not getattr(self, "_tip_job", None):

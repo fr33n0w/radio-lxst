@@ -170,10 +170,13 @@ class Scheduler:
     def find(self, key):
         """An entry by id, by its number in the list (1..) or by show name."""
         with self.lock:
+            for e in self.entries:  # the id first: one made only of digits is not a number in the list
+                if e["id"] == key:
+                    return e
             if key.isdigit() and 1 <= int(key) <= len(self.entries):
                 return self.entries[int(key) - 1]
             for e in self.entries:
-                if e["id"] == key or (e["show"] and e["show"].lower() == key.lower()):
+                if e["show"] and e["show"].lower() == key.lower():
                     return e
         return None
 

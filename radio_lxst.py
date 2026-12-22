@@ -2,6 +2,7 @@
 # radio-lxst: internet radio over Reticulum, listeners "call" it with any LXST phone (Sideband, rnphone).
 
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import sys
 import re
 import json
@@ -29,6 +30,8 @@ except Exception:
 import bpm as bpmdet
 import radio_client  # noqa: F401  (announce stamps out of this process, before any Destination)
 import master as mastering
+import plugins
+import filecheck
 
 from LXST.Codecs import Opus
 from LXST.Codecs.libs.pyogg import opus, OpusEncoder
@@ -63,7 +66,7 @@ def keep_path():
 
 keep_path()
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 APP_NAME = "lxst"
 ASPECT = "telephony"
@@ -91,7 +94,12 @@ PAGE_READS_MAX_PER_MIN = 6  # NomadNet page asked by a player over its listening
 PAGE_MAX = 32768  # characters of that page sent at most
 PAGE_CHUNK = 340  # bytes per piece when a player asks the page in pieces: answer fits one link packet
 PAGE_CHUNK_KEEP_S = 120  # the page rendered for the first piece serves the next ones this long
+MINI_PX = 28  # tiny picture side for small players (pic_mini)
+MINI_COMMENTS = 20  # latest comments for small players (comments_mini)
+MINI_MAX_BYTES = 3000  # what a small player keeps of one answer
+PIECES_MAX_PER_MIN = 120  # pieces of mini answers a listener may ask per minute
 VOTE_GRACE_S = 30        # the track that just ended can still be voted this long
+IDENTIFY_WAIT_S = 60     # a link that never identifies is closed after this (flood of empty links)
 NAME_RETRY = 30          # seconds between name lookups of a listener still unnamed
 FIELD_SIGNALLING = 0x00
 FIELD_FRAMES = 0x01
@@ -283,10 +291,14 @@ def read_playlist(path):
             pass
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pls":
-        entries = list(re.findall(r"(?im)^\s*file\d+\s*=\s*(.+?)\s*$", text))
+        entries = []  # line by line, no regex on the whole line: a line full of spaces cannot stall it
+        for line in text.splitlines():
+            key, eq, val = line.partition("=")
+            if eq and val.strip() and re.fullmatch(r"\s*file\d+\s*", key, re.I):
+                entries.append(val.strip())
     elif ext in (".xspf", ".wpl", ".asx") or text.lstrip().startswith("<"):
         import html
-        found = re.findall(r"(?is)<location>\s*(.*?)\s*</location>", text)
+        found = [f.strip() for f in re.findall(r"(?is)<location>(.*?)</location>", text)]  # no \s* around: slow on long spaces
         found += re.findall(r"""(?i)<(?:media|ref|entryref)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""", text)
         entries = [html.unescape(e) for e in found]
     else:  # m3u / m3u8: one entry per line, # = comment or #EXTINF
@@ -307,6 +319,10 @@ def read_playlist(path):
             skipped["URL"] = skipped.get("URL", 0) + 1
             continue
         p = os.path.normpath(os.path.join(base, os.path.expanduser(e.replace("\\", os.sep))))
+        if "%" in e and not os.path.isfile(p):  # a relative URI (xspf): b%20b.mp3 = "b b.mp3"
+            q = os.path.normpath(os.path.join(base, os.path.expanduser(unquote(e).replace("\\", os.sep))))
+            if os.path.isfile(q):
+                p = q
         if not p.lower().endswith(AUDIO_EXTS):
             skipped["not supported"] = skipped.get("not supported", 0) + 1
         elif not os.path.isfile(p):
@@ -614,7 +630,12 @@ class Playlist:
         if self.scanned:  # not read yet (Restart on a big folder): the track may still come
             self._forced = None
         i = self.order.index(self.current) + 1 if self.current in self.order else self._idx
+        while i < len(self.order) and self.is_broken(self.order[i]):  # found broken by Check files: not played
+            i += 1
         return self.order[i] if i < len(self.order) else None
+
+    def is_broken(self, path):
+        return bool(self.store) and filecheck.for_storage(os.path.dirname(self.store)).broken(path)
 
     def next(self):
         with self.lock:
@@ -632,7 +653,9 @@ class Playlist:
                     if self.shuffle:
                         random.shuffle(self.order)
                         self._changed()
-                    p = self.order[0]
+                    p = next((q for q in self.order if not self.is_broken(q)), None)
+                    if p is None:
+                        return None
         with self.lock:
             self.current = p
             self._idx = self.order.index(p)
@@ -706,6 +729,8 @@ class Playlist:
 
 
 JINGLE_ORDERS = ("name", "random")
+JINGLE_FADES = ("tracks", "short", "none")  # in and out of a jingle: like the tracks, 0.3 s, a clean cut
+JINGLE_SHORT_S = 0.3
 JINGLE_DUCK_S = 0.6     # stream: s the stream takes to go down before a jingle and back up after it
 JINGLE_LEAD_MAX_S = 10  # stream: silence skipped at the start of a jingle, at most
 
@@ -744,6 +769,9 @@ class Jingles:
 
     def order(self):
         return self.s.get("jingle_order") if self.s.get("jingle_order") in JINGLE_ORDERS else "name"
+
+    def fade_mode(self):
+        return self.s.get("jingle_fade") if self.s.get("jingle_fade") in JINGLE_FADES else "tracks"
 
     def on(self):
         return bool(self.s.get("jingle_on")) and bool(self.files())
@@ -1049,10 +1077,11 @@ def _wrap_ms(d, p):
 
 
 class _Pending:
-    """FIFO of decoded samples: push at the end, take from the front, amortized copies."""
+    """FIFO of decoded samples: push at the end, take from the front. Kept as 16 bit, as ffmpeg gives them (the
+    samples read come back exact), in a buffer sized for what the track holds back: a quarter of float32 doubled."""
 
-    def __init__(self):
-        self.a = np.zeros((1 << 16, CHANNELS), np.float32)
+    def __init__(self, cap=1 << 16):
+        self.a = np.zeros((max(1 << 12, int(cap)), CHANNELS), np.int16)
         self.s = self.e = 0
 
     def __len__(self):
@@ -1061,23 +1090,23 @@ class _Pending:
     def push(self, x):
         live = self.e - self.s
         if self.e + len(x) > len(self.a):
-            if live + len(x) <= len(self.a) // 2:
+            if live + len(x) <= len(self.a):
                 self.a[:live] = self.a[self.s:self.e]
             else:
-                b = np.zeros((2 * (live + len(x)), CHANNELS), np.float32)
+                b = np.zeros((int((live + len(x)) * 1.25), CHANNELS), np.int16)
                 b[:live] = self.a[self.s:self.e]
                 self.a = b
             self.s, self.e = 0, live
-        self.a[self.e:self.e + len(x)] = x
+        self.a[self.e:self.e + len(x)] = np.clip(np.rint(x * 32768), -32768, 32767)
         self.e += len(x)
 
     def take(self, n):
-        v = self.a[self.s:self.s + n].copy()
+        v = self.a[self.s:self.s + n].astype(np.float32) / 32768
         self.s += len(v)
         return v
 
     def array(self):
-        return self.a[self.s:self.e].copy()
+        return self.a[self.s:self.e].astype(np.float32) / 32768
 
 
 def _intro_beat(path, bpm, beat, limit=60, diag=None, n=0):
@@ -1232,6 +1261,14 @@ def tag_info(tags):
     return {k: _plain(_tag_text(v), TAG_INFO_MAX[k]) for k, v in out.items()}
 
 
+def tag_who(tags):
+    """Artist, title and composer from the tags only, for plugins (Play log): {'artist', 'title', 'composer'}, the ones present."""
+    t = {str(k).lower(): " ".join(str(v).split()) for k, v in (tags or {}).items() if str(v).strip()}
+    out = {"artist": t.get("artist") or t.get("album_artist") or "", "title": t.get("title") or "",
+           "composer": t.get("composer") or ""}
+    return {k: _plain(_tag_text(v), 128) for k, v in out.items() if v}
+
+
 def _cyrillic_bytes(b):
     """Windows-1251 Russian text: whole words of bytes over 0xBF (Western text has a few accents in ASCII words)."""
     letters = [c for c in b if c >= 0xC0 or 0x41 <= c <= 0x5A or 0x61 <= c <= 0x7A]
@@ -1322,6 +1359,7 @@ class Source:
         self.now_playing = ""
         self.now_path = None  # folder: file on air now
         self.now_info = {}  # folder: album / year / genre of it from its tags (tag_info)
+        self.now_who = {}  # folder: artist / title / composer of it from its tags (tag_who)
         self.state = "starting"
         self.running = True
         self.proc = None
@@ -1377,6 +1415,7 @@ class Source:
         wait = (self._cur - self._flushed) / SAMPLE_RATE + len(self.frames) * FRAME_MS / 1000
         self.now_playing, self.now_path, self.state = name, path, "playing"
         self.now_info = getattr(self, "_next_info", {}) if path else {}
+        self.now_who = getattr(self, "_next_who", {}) if path else {}
         self.track_dur, self._track_t0, self._track_lead = self._next_dur, time.monotonic() + wait, lead
         self.jingle_on_air, self.list_jingle_on_air = self._is_jingle, self._list_jingle
         if self._is_jingle or self._list_jingle:  # not a track: no played mark, not in the stats
@@ -1766,6 +1805,13 @@ class Source:
         diag["why"] = f"no bar with {n} beats left in the track"
         return None
 
+    def _fade_mix(self, sr):
+        """Fade and mix in samples for the file now: a jingle may have its own (Jingle fade)."""
+        mode = self.jingles.fade_mode() if self.jingles and (self._is_jingle or self._list_jingle) else "tracks"
+        if mode == "tracks":
+            return int(max(0, self.fade) * sr), int(max(0, self.mix) * sr), False
+        return (int(JINGLE_SHORT_S * sr) if mode == "short" else 0), 0, True
+
     def _play_file(self, path):
         self._check = None  # a mix into a track too short to read it all is not measured
         self._seek = None   # a seek asked for the track before does not move this one
@@ -1773,8 +1819,10 @@ class Source:
         self.resume = None
         self._gain = self._track_gain(path)
         sr = SAMPLE_RATE
-        fade = int(max(0, self.fade) * sr)
-        mix = int(max(0, self.mix) * sr)
+        fade, mix, own = self._fade_mix(sr)
+        if own and self._overlap:  # a jingle on its own: it starts after the track before, never under it
+            self._cur += self._overlap
+            self._overlap = 0
         beats = 0 if self._is_jingle or self._list_jingle else int(max(0, self.beats or 0))  # a jingle mixes or fades, no beatmix
         trim = self.trim
         info = self._bpm_info(path) if beats else None
@@ -1847,6 +1895,7 @@ class Source:
         self._next_dur, tags = probe_track(path)
         shown = tag_title(tags, name)
         self._next_info = {} if self._is_jingle or self._list_jingle else tag_info(tags)
+        self._next_who = {} if self._is_jingle or self._list_jingle else tag_who(tags)
         if plan:
             mix_at, win = tl["at"], int(round(tl["n"] * 60 / tl["bpm"] * sr))
             a = mix_at - self._flushed
@@ -1868,7 +1917,9 @@ class Source:
                 self._mark_mix(self._overlap, path)
         lead_trim = trim and not plan  # a beatmixed track starts on its beat
         cut_gaps = trim and not info   # the beat grid needs the track in one piece
-        acc = _Pending()  # decoded, not yet added: grows without copying it all at every frame
+        # decoded, not yet added: room for what is held back (mix, beatmix) and some slack; a long silence grows it
+        room = int((hold + FRAME_SAMPLES * 2) * 1.25)
+        acc = _Pending(room)
         pend = None       # the same as an array, once the reading loop is over
         pos = 0          # track samples already added to the output
         started = False  # first audible sample seen (trim)
@@ -1905,7 +1956,7 @@ class Source:
                         acc.push(loop_in_now())
                     self._skip, skipped = False, True
                     # settings of now, even if changed during this track
-                    fade, mix = int(max(0, self.fade) * sr), int(max(0, self.mix) * sr)
+                    fade, mix, _ = self._fade_mix(sr)
                     g, bn = self._grid, int(max(0, self.beats or 0))
                     pend = acc.array()
                     if g and bn and pos:
@@ -1926,7 +1977,7 @@ class Source:
                     t, self._seek = self._seek, None
                     p2 = self._seek_to(t, path, name, info, pos, fin, lin_w)
                     if p2:
-                        proc, acc, silent, seek_in = p2, _Pending(), 0, SEEK_FADE
+                        proc, acc, silent, seek_in = p2, _Pending(room), 0, SEEK_FADE
                 raw = proc.stdout.read(FRAME_BYTES)
                 if len(raw) < 4:
                     break
@@ -2289,6 +2340,7 @@ class Radio:
         self._xf_pos = self._xf_len = 0
         self._xf_deadline = 0.0
         self.monitor = None  # local listening, a Player from radio_client
+        self.web_monitor = None  # station_webmon.WebMonitor: listening in the browsers of the web page
         self.on_air = False
         self.announce_on_start = True
         self.quiet_start = False  # after a Restart: on air again without announce and subscriber messages
@@ -2334,6 +2386,8 @@ class Radio:
         self.limiter_on = True
         self.limiter = Limiter()
         self.master = mastering.Master()  # filters, EQ, leveler, compressor, saturator: before volume and limiter
+        self.plugins = plugins.Host("", "station", SAMPLE_RATE, log=lambda m: RNS.log(m, RNS.LOG_NOTICE))  # folder set by who loads the settings
+        self.plugins.now = self.plugin_now
 
         self.dest = RNS.Destination(identity, RNS.Destination.IN, RNS.Destination.SINGLE, APP_NAME, ASPECT)
         self.dest.set_link_established_callback(self._link_established)
@@ -2361,10 +2415,21 @@ class Radio:
         # the big version of one of them, only for a player's zoom window
         self.dest.register_request_handler("cover_hd", response_generator=self._cover_hd_request,
                                            allow=RNS.Destination.ALLOW_ALL)
+        # small players (no bz2, little RAM): a tiny picture and the latest comments, in one-packet pieces
+        self.dest.register_request_handler("pic_mini", response_generator=self._pic_mini_request,
+                                           allow=RNS.Destination.ALLOW_ALL)
+        self.dest.register_request_handler("comments_mini", response_generator=self._comments_mini_request,
+                                           allow=RNS.Destination.ALLOW_ALL)
         import covers
         from station_stats import Stats
         from station_votes import Votes
         self.covers = covers.Covers(self.storage, log=lambda m: RNS.log(m, RNS.LOG_WARNING))
+        self.covers.art = self.plugins  # an art plugin draws logo and covers without a picture
+        import station_art
+        self.art_studio = station_art.Studio(self)  # art pictures kept as real ones
+        self.plugins.art_now = self.art_studio.now
+        self.plugins.studio = self.art_studio
+        self._minis = {}  # (hash, px) -> packed tiny picture, the last ones
         self.stats = Stats(self)
         self.votes = Votes(self.storage, log=lambda m: RNS.log(m, RNS.LOG_WARNING))
         from station_social import Hearts, Comments
@@ -2697,6 +2762,37 @@ class Radio:
         src = self.shown_source  # names and tags of files from anywhere: one clean line out (RRC, LXMF, page)
         return _plain((src.now_playing or "-" if src.folder else self.live_np(src)) if src else "-", 200) or "-"
 
+    def plugin_now(self):
+        """What general plugins get with each event."""
+        on = bool(self.on_air and self.source)
+        jg = getattr(self.source, "jingles", None)
+        return {"on_air": on, "station": self.name, "track": self.track_text() if on else "",
+                "info": self.track_info() if on else {}, "listeners": len(self.listeners),
+                "show": self.show_name if on else "", "hidden": bool(self.hide_titles),  # hidden: titles not public
+                "jingle": bool(on and getattr(self.source, "jingle_now", False)),
+                "jingle_folder": jg.folder() if jg else "", **(self.track_who() if on else {})}
+
+    def track_who(self):
+        """For plugins: artist / title / composer (tags, or the live title split at ' - '), length, source kind."""
+        src = self.shown_source
+        if not src:
+            return {}
+        if src.folder:
+            prog = src.track_progress() if hasattr(src, "track_progress") else None
+            out = {"source": "playlist", "duration": round(prog[1], 1) if prog else None, **src.now_who,
+                   **{k: src.now_info[k] for k in ("al", "yr", "gn") if src.now_info.get(k)}}  # even with hidden titles
+            out.setdefault("title", _plain(os.path.splitext(os.path.basename(src.now_path or ""))[0], 128))
+            return out
+        relay = getattr(src, "relay", False)
+        text = src.now_playing if relay else getattr(src, "stream_title", "")
+        out = {"source": "relay" if relay else "line" if getattr(src, "device", "") else "live", "duration": None}
+        a, sep, t = _plain(text or "", 256).partition(" - ")
+        if sep and a and t:
+            out["artist"], out["title"] = a[:128], t[:128]
+        elif a and a != "-":
+            out["title"] = a[:128]
+        return out
+
     def track_info(self):
         """Album / year / genre of the track on air from its tags ({} with hidden titles or none in the tags)."""
         src = self.shown_source
@@ -2728,7 +2824,7 @@ class Radio:
         elif np_ and self.show_name:
             np_ = f"{self.show_name} | {np_}"
         m = {"v": __version__, "n": self.name[:48], "l": n, "s": self.slots, "np": np_[:112],
-             "kb": quality_kb(), "air": self.on_air}
+             "kb": quality_kb(), "air": self.on_air, "mi": 1}  # mi: answers pic_mini / comments_mini
         if self.show_name:
             m["t"] = self.show_name[:48]
         ch = self.chat
@@ -2772,7 +2868,8 @@ class Radio:
         lg = self.covers.logo(self.logo_path, self.logo_fx, self.name)
         cv = None
         if src and self.on_air and src.folder:
-            cv = self.covers.cover(getattr(src, "now_path", None), self.cover_fx, self.default_cover, self.hide_titles)
+            cv = self.covers.cover(getattr(src, "now_path", None), self.cover_fx, self.default_cover, self.hide_titles,
+                                  self.name)
         return lg, cv
 
     def picture(self, h):
@@ -2810,6 +2907,86 @@ class Radio:
         lst.hd_hits.append(now)
         # not ready yet: an answer all the same (None sends nothing and the player would wait for its timeout)
         return self.picture_hd(data[:16]) or {"wait": 1}
+
+    # small players: answers in one-packet pieces {"b": bytes, "n": next offset, "t": total}
+    @staticmethod
+    def _mini_offset(data):
+        off = data.get("o", 0)
+        return off if isinstance(off, int) and not isinstance(off, bool) and 0 <= off <= MINI_MAX_BYTES else None
+
+    def _mini_piece(self, lst, b, off):
+        now = time.time()
+        lst.piece_hits = [t for t in getattr(lst, "piece_hits", []) if now - t < 60]
+        if len(lst.piece_hits) >= PIECES_MAX_PER_MIN:
+            return {"err": "too many, wait a minute"}
+        lst.piece_hits.append(now)
+        end = min(len(b), off + PAGE_CHUNK)
+        return {"b": b[off:end], "n": end, "t": len(b)}
+
+    def _pic_mini_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """data {"h": picture hash, "px": side, "o": offset} -> a piece of msgpack {"w", "h", "p", "f"}:
+        first frame, 16 colours, 4 bits a pixel; {"wait": 1} while a relay fetches it."""
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not self.send_covers or not isinstance(data, dict):
+            return None
+        h, px, off = data.get("h"), data.get("px", MINI_PX), self._mini_offset(data)
+        if (not isinstance(h, str) or not isinstance(px, int) or isinstance(px, bool) or not 8 <= px <= 64
+                or off is None):
+            return {"err": "bad request"}
+        key = (h[:16], px)
+        b = self._minis.get(key)
+        if b is None:
+            now = time.time()
+            lst.cover_hits = [t for t in getattr(lst, "cover_hits", []) if now - t < 60]
+            if len(lst.cover_hits) >= COVERS_MAX_PER_MIN:
+                return {"err": "too many, wait a minute"}
+            lst.cover_hits.append(now)
+            d = self.picture(h[:16])
+            if d is None:
+                return {"wait": 1} if getattr(self.shown_source, "relay", False) else {"err": "no picture"}
+            import covers
+            m = covers.mini(d, px)
+            if m is None:
+                return {"err": "no picture"}
+            b = mp.packb(m)
+            self._minis[key] = b
+            while len(self._minis) > 30:
+                self._minis.pop(next(iter(self._minis)))
+        return self._mini_piece(lst, b, off)
+
+    def _comments_mini_request(self, path, data, request_id, link_id, remote_identity, requested_at):
+        """data {"o": offset} -> a piece of msgpack [[who, track or "", text, written], ...], newest first,
+        plus "cn" (newest change); offset 0 takes them again, the next pieces come from that copy."""
+        lst = self.listeners.get(link_id)
+        if not lst or lst.state != "listening" or not isinstance(data, dict):
+            return None
+        if not self.accept_comments:
+            return {"off": 1}
+        off = self._mini_offset(data)
+        if off is None:
+            return {"err": "bad request"}
+        src = self.shown_source
+        relay = getattr(src, "relay", False)
+        if not off:
+            if self._over(lst, "read", COMMENT_READS_MAX_PER_MIN * (4 if relay else 1)):
+                return {"err": "too many, wait a minute"}
+            rows = src.r.cm_since(0).get("c", []) if relay else self.comments.latest(MINI_COMMENTS)
+            out, size = [], 1
+            for x in reversed([x for x in rows if not x.get("x")][-MINI_COMMENTS:]):
+                row = [str(x.get("w") or "")[:32], str(x.get("tn") or "")[:64], str(x.get("tx") or ""),
+                       int(x.get("at") or 0)]
+                n = len(mp.packb(row))
+                if size + n > MINI_MAX_BYTES:
+                    break
+                out.append(row)
+                size += n
+            lst.cm_mini = (time.time(), mp.packb(out))
+        cached = getattr(lst, "cm_mini", None)
+        if not cached or time.time() - cached[0] > PAGE_CHUNK_KEEP_S:
+            return {"err": "expired, ask again"}
+        r = self._mini_piece(lst, cached[1], off)
+        r["cn"] = src.r.cm_newest() if relay else self.comments.newest()
+        return r
 
     # likes / dislikes
     def vote_track(self, src=None, np_=None):
@@ -3316,6 +3493,18 @@ class Radio:
         link.set_remote_identified_callback(self._identified)
         link.set_packet_callback(lambda data, packet: self._packet(lst, data))
         self._signal(link, [STATUS_AVAILABLE])
+        t = threading.Timer(IDENTIFY_WAIT_S, self._identify_timeout, args=(lst,))
+        t.daemon = True
+        t.start()
+
+    def _identify_timeout(self, lst):
+        if lst.state == "connecting" and lst.link.status != RNS.Link.CLOSED:
+            RNS.log(f"Link {RNS.prettyhexrep(lst.link.link_id)} closed: not identified in {IDENTIFY_WAIT_S} s",
+                    RNS.LOG_NOTICE)
+            try:
+                lst.link.teardown()
+            except Exception:
+                pass
 
     def _identified(self, link, identity):
         lst = self.listeners.get(link.link_id)
@@ -3456,6 +3645,8 @@ class Radio:
                 frame = pcm_frame(src, pcm)
             if self.master.active:
                 frame = self.master.process(frame)
+            if self.plugins.chain:
+                frame = self.plugins.process(frame)
             if self.gain_db:
                 frame = frame * 10 ** (self.gain_db / 20)
             if self.limiter_on:
@@ -3472,6 +3663,9 @@ class Radio:
             mon = self.monitor
             if mon is not None:
                 mon.push(frame)
+            wm = self.web_monitor
+            if wm is not None and wm.on:
+                wm.push(frame)
             with self.lock:
                 active = [l for l in self.listeners.values() if l.state == "listening"]
             # Steady: two frames in one 120 ms packet, the first one waits here
@@ -3678,6 +3872,48 @@ def identity_replace(path, ident):
     return bak
 
 
+def web_password_cli(storage, settings_file):
+    """--web-password: to the running station, else into the settings file for the next start."""
+    import getpass
+    import station_ctl
+    import station_web
+    pw = getpass.getpass(f"Web control password (at least {station_web.PW_MIN} characters): ")
+    if len(pw.strip()) < station_web.PW_MIN:
+        sys.exit("Too short, nothing changed")
+    if getpass.getpass("Same password again: ") != pw:
+        sys.exit("Not the same, nothing changed")
+    pw = pw.strip()
+    if station_ctl.query(storage, "web") is not None:  # a station without windows runs: set it there, live
+        if station_ctl.query(storage, f"web password {pw}") is None:
+            sys.exit("The station refused the password")
+        print("\n".join(station_ctl.query(storage, "web on") or ["The station did not turn the page on"]))
+        return
+    lock = lock_station(storage) if os.path.isdir(storage) else None
+    if lock is None and os.path.isdir(storage):
+        sys.exit("The station window runs with this identity: set it there, Settings > Web control")
+    if lock:
+        lock.close()
+    if not settings_file:
+        sys.exit("Give --settings FILE: the web control page settings are kept there")
+    try:
+        with open(settings_file, encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        d = {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"Cannot read {settings_file}: {e}")
+    d.update(web_pw=station_web.hash_password(pw), web_on=True)
+    tmp = settings_file + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, settings_file)
+    station_web.forget_sessions(storage)
+    port = d.get("web_port") or 8580
+    print(f"Saved in {settings_file}: web control page on from the next start, http://127.0.0.1:{port}/"
+          + (" (other computers too)" if d.get("web_lan") else
+             " (this computer only; --ctl web lan on for other computers)"))
+
+
 def lock_station(storage):
     """One station per storage folder (= identity folder): returns the lock (keep it open) or None if taken."""
     os.makedirs(storage, exist_ok=True)
@@ -3836,6 +4072,8 @@ def load_settings_file(path):
 
 
 def main():
+    import launch
+    launch.std_replace()
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description="Internet radio over Reticulum LXST")
     ap.add_argument("--settings", metavar="FILE",
@@ -3882,6 +4120,8 @@ def main():
                     help="Steady sends 120 ms packets to phones too (default: phones always get 60 ms)")
     ap.add_argument("--ceiling", type=float, default=-2.0, help="limiter ceiling in dBFS")
     ap.add_argument("--status", type=int, default=15, help="seconds between status lines, 0 = none")
+    ap.add_argument("--web-password", action="store_true",
+                    help="set the web control page password (asked here) and turn the page on")
     ap.add_argument("--ctl", nargs="*", metavar="COMMAND",
                     help="talk to the station running with this identity: one command (e.g. --ctl next), "
                          "or none for a prompt; --ctl help lists them")
@@ -3907,6 +4147,8 @@ def main():
     if a.ctl is not None:
         import station_ctl
         return station_ctl.ctl_main(storage, a.ctl)
+    if a.web_password:
+        return web_password_cli(storage, pre.settings)
     if a.stats:
         import station_ctl
         import station_stats
@@ -3965,9 +4207,12 @@ def main():
     st.radio = radio
     st.start_page()
     st.start_chat()
-    radio.admin_run = lambda line, who: st.run(line, who, remote=True)
+    radio.admin_run = lambda line, who, local=False: st.run(line, who, remote=True, local=local)
     import station_remote
     radio.remote = station_remote.Remote(radio, st, radio.admin_run)  # the GUI of an admin, over a Link
+    import station_web
+    radio.web = station_web.WebUI(radio, st)
+    web_state = radio.web.apply()
     restarting = []
 
     def restart(notify, new_identity=False):
@@ -4013,6 +4258,7 @@ def main():
           + (radio.lxmf_hash if radio.lxmf_on else "off"))
     print(f"  Source: {a.url or a.folder or a.input or ('relay of ' + a.relay if a.relay else '-')}")
     print(f"  Control: {where}")
+    print(f"  Web control page: {web_state}")
     import launch
     print(f"  Commands from another terminal: {'radio-lxst server' if launch.COMPILED else 'python radio_lxst.py'}"
           + (f" --settings {pre.settings}" if pre.settings else f" --identity {a.identity}") + " --ctl\n")
@@ -4033,6 +4279,7 @@ def main():
     if radio.on_air and not restarting:
         radio.room_notice("rrc_off_air")
     radio.remote.close()
+    radio.web.close()
     radio.stop()
     if ctl:
         ctl.close()

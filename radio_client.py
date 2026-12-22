@@ -2,6 +2,7 @@
 # radio-lxst client: tunes in to a radio-lxst station (or any LXST phone) and plays it with a deep buffer.
 
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import sys
 import json
 import math
@@ -23,7 +24,7 @@ except Exception:
 
 from LXST.Codecs import Opus
 
-__version__ = "1.0"
+__version__ = "1.1"
 
 
 def official_version(v):
@@ -103,6 +104,46 @@ def _stamps_to_child():
 
 _stamps_to_child()
 
+
+def _gentle_link_stamps():
+    """Link stamps are made in this process, one per status request: without pauses the audio thread waits for the
+    GIL and the sound card runs dry. Same search as RNS, 1 ms of rest every ~2; without rests when the player is
+    stopped (a new call must not wait)."""
+    from RNS import Stamps
+    orig = getattr(Stamps, "job_simple", None)
+    if orig is None or not hasattr(Stamps, "_loop_key") or getattr(orig, "_gentle", False):
+        return
+    # Windows before Python 3.11 sleeps 15 ms at least: longer turns there
+    turn = 0.015 if sys.platform == "win32" and sys.version_info < (3, 11) else 0.002
+
+    def job_simple(stamp_cost, workblock, message_id, size, mode=Stamps.MODE_STAMP):
+        if mode != Stamps.MODE_KEYSTAMP:
+            return orig(stamp_cost, workblock, message_id, size, mode)
+        target = Stamps.target_from_fp(stamp_cost)
+        jobs, total, pair, found = Stamps.active_jobs, 0, None, False
+        jobs[message_id] = False
+        each, start = 20, time.monotonic()
+        try:
+            while not found and not jobs[message_id]:
+                t = time.perf_counter()
+                pair, n, found = Stamps._loop_key(workblock, target, lambda: jobs[message_id], each)
+                total += n
+                # as many keys as fit a turn: a phone makes far fewer than a PC
+                each = max(4, min(400, int(each * turn / max(1e-5, time.perf_counter() - t))))
+                if len(_players) == 1 or any(p.running for p in _players[1:]):
+                    time.sleep(0.001)
+            return (None if jobs[message_id] else pair), total
+        finally:
+            took = time.monotonic() - start
+            if LOG_STALLS[0] and took > 1:
+                RNS.log(f"Link stamp took {took:.1f} s" + ("" if found else ", not found"), RNS.LOG_NOTICE)
+            jobs.pop(message_id, None)
+    job_simple._gentle = True
+    Stamps.job_simple = job_simple
+
+
+_gentle_link_stamps()
+
 STATION_ASPECT = "radiolxst.station"
 FIELD_SIGNALLING = 0x00
 FIELD_FRAMES = 0x01
@@ -153,10 +194,10 @@ RETRY_WAITS = (15, 30, 60, 120)  # pauses before redialing after a drop while pl
 HANGUP_WAITS = (15, 30, 60)     # same after the station hung up, if reconnect is on
 NO_AUDIO_S = 20                 # playing but no audio this long = lost (RNS notices a dead link much later)
 STEADY_S = 60                   # this much good listening resets the retry count
-STATUS_EVERY = 180              # seconds between status requests to one station
-STATUS_BACKOFF_MAX = 20         # no reply: the wait doubles up to this many times STATUS_EVERY (path requests flood)
+STATUS_EVERY = 1200             # seconds between status requests to one station
+STATUS_BACKOFF_MAX = 3          # no reply: the wait doubles up to this many times STATUS_EVERY (path requests flood)
 STATUS_MIN_GAP = 15             # Refresh button: not more often than this per station
-STATUS_WINDOW = 24 * 3600       # only stations heard (announce or answer) in the last day are asked
+STATUS_WINDOW = 6 * 3600        # stations silent longer (no announce or answer): asked once, off ("no reply") if no answer
 STATUS_PARALLEL = 1             # status requests at once: parallel path/link stamps paused the audio 80-150 ms
 STATUS_TIMEOUT = 25             # path + link + answer
 NO_ANSWER = "no answer"
@@ -587,6 +628,7 @@ class Player:
         self.muted = False
         self.leveler = Leveler()
         self.level_on = False
+        self.plugins = None  # plugins.Host of the player window: its audio plugins change what this player hears
         self.frames = deque()
         self.buffered = 0
         self.lock = threading.Lock()
@@ -751,6 +793,9 @@ class Player:
                 target = max(0.5, self.prefill / 2)  # refill faster after a dropout
                 fed = False  # the card empties while we refill: not a card gap
                 continue
+            pg = self.plugins
+            if pg is not None and pg.chain:
+                f = pg.process(f if f.shape[1] == 2 else np.repeat(f[:, :1], 2, axis=1))
             kp = bpmdet.k_power(f)  # one analysis for the leveler and the meter
             if self.level_on:
                 f, g = self.leveler.process(f, kp)
@@ -784,6 +829,19 @@ def monitor_player(device=None):
     return _monitor
 
 
+TUNING = {"searching": "Searching...", "connecting": "Connecting...", "ringing": "Ringing...",
+          "buffering": "Buffering...", "retrying": "Retrying..."}
+
+
+def tuning_text(snap):
+    """What the station list shows for the station being tuned in (not playing yet), "" otherwise."""
+    st = snap.get("state")
+    if st not in TUNING or not snap.get("call_id"):
+        return ""
+    m = snap.get("message") or ""
+    return m[:1].upper() + m[1:] if st == "retrying" and m.startswith("retry") else TUNING[st]
+
+
 def announce_emitted(destination_hash):
     """Emission time of the announce just received (signed by the station, repeaters cannot change it), 0 if unknown."""
     try:
@@ -806,6 +864,14 @@ class Station:
         self.fav = False  # starred by the user: listed first
         self.heard = time.time()
         self.off_since = None  # when we first saw it off air or silent (None = on air or not known yet)
+        self.no_answer = 0  # last call that failed; cleared by a call that plays or a new announce
+
+    @property
+    def air_text(self):
+        """ON, ON - No reply (on air by its status, but our last call got nothing), off."""
+        if not self.on_air:
+            return "off"
+        return "ON - No reply" if self.no_answer else "ON"
 
     def set_air(self, on):
         if on:
@@ -835,7 +901,7 @@ class Station:
         return {"call_id": self.call_id, "name": self.name, "listeners": self.listeners,
                 "now_playing": self.now_playing, "kbps": self.kbps, "on_air": self.on_air, "heard": self.heard,
                 "slots": self.slots, "emitted": self.emitted, "legacy": self.legacy, "checked": self.checked,
-                "version": self.version, "fav": self.fav, "off_since": self.off_since}
+                "version": self.version, "fav": self.fav, "off_since": self.off_since, "no_answer": self.no_answer}
 
 
 class Directory:
@@ -850,6 +916,9 @@ class Directory:
         self.on_heard = None  # (call_id): a station really spoke (new announce)
         self._busy = set()
         self._busy_lock = threading.Lock()
+        self._force = set()  # asked even if not heard for STATUS_WINDOW (silent check)
+        self.round = None  # Refresh going on: {"todo", "total", "done", "now", "on", "off", "silent"}
+        self.note = ("", 0)  # how the last Refresh ended, until when it is shown
         try:
             with open(path, encoding="utf-8") as f:
                 for d in json.load(f):
@@ -863,12 +932,22 @@ class Directory:
                     s.version = str(d.get("version") or "")
                     s.fav = bool(d.get("fav", False))
                     s.off_since = d.get("off_since")
+                    s.no_answer = d.get("no_answer", 0) or 0
                     if s.off_since is None and not s.on_air:
                         s.off_since = time.time()  # list from an older version: counted from now
                     self.stations[s.call_id] = s
         except Exception:
             pass
+        self.expire_silent()
         RNS.Transport.register_announce_handler(self)
+
+    def expire_silent(self):
+        """Stations shown on air but not heard for STATUS_WINDOW: asked once more, off ("no reply") only if they
+        do not answer. The player may have been closed or offline, so silence alone is not proof."""
+        now = time.time()
+        for s in list(self.stations.values()):
+            if (s.on_air or s.now_playing == "not heard") and not s.legacy and now - s.heard > STATUS_WINDOW:
+                self._force.add(s.call_id)
 
     def received_announce(self, destination_hash, announced_identity, app_data):
         try:
@@ -899,10 +978,17 @@ class Directory:
                 s.set_air(s.on_air)
                 RNS.log(f"Heard station {s.name or cid} ({'on air' if s.on_air else 'off air'})", RNS.LOG_NOTICE)
             else:
-                # the announce only says the station exists: its state is asked (status request)
-                s = old or Station(cid, on_air=False)
+                # stations announce while on air: no link needed, track and listeners come with the next round
+                s = old or Station(cid)
+                if old is None:
+                    s.checked = time.time()
+                elif not s.on_air:
+                    s.listeners, s.now_playing = None, ""
+                s.on_air = True
+                s.set_air(True)
                 s.name, s.kbps, s.legacy, s.heard = plain(info.get("n", ""), 48), _num(info.get("kb")), False, time.time()
-                s.checked, s.fails = 0, 0  # ask now
+                s.fails = 0
+                s.no_answer = 0  # it spoke again (maybe restarted): worth a new try
                 RNS.log(f"Heard station {s.name or cid}", RNS.LOG_NOTICE)
             s.emitted = emitted
             s.version = plain(info.get("v") or s.version, 16)
@@ -926,27 +1012,65 @@ class Directory:
     # live state: asked to the station (GET "status" over a Link), never put in announces
     def poll(self, skip=()):
         """Ask the stations heard lately for their state, a few at a time, each every STATUS_EVERY s."""
+        self.expire_silent()
         now = time.time()
         with self._busy_lock:
+            r = self.round
+            if r and r["done"] < r["total"]:  # a Refresh first, the usual checks after it
+                while r["todo"] and len(self._busy) < STATUS_PARALLEL:
+                    s = self.stations.get(r["todo"].pop(0))
+                    if s is None or s.call_id in skip:  # forgotten or tuned in meanwhile
+                        r["done"] += 1
+                        continue
+                    self._busy.add(s.call_id)
+                    s.checked, s.fails, r["now"] = now, 0, s.call_id
+                    threading.Thread(target=self._check, args=(s, r), daemon=True).start()
+                return
             for s in sorted(list(self.stations.values()), key=lambda s: s.checked):
                 if len(self._busy) >= STATUS_PARALLEL:
                     break
                 wait = STATUS_EVERY * min(2 ** s.fails, STATUS_BACKOFF_MAX)
-                if s.legacy or s.call_id in skip or s.call_id in self._busy or now - s.heard > STATUS_WINDOW \
-                        or now - s.checked < wait:
+                if s.legacy or s.call_id in skip or s.call_id in self._busy or now - s.checked < wait \
+                        or (now - s.heard > STATUS_WINDOW and s.call_id not in self._force):
                     continue
                 self._busy.add(s.call_id)
                 s.checked = now
                 threading.Thread(target=self._check, args=(s,), daemon=True).start()
 
     def refresh(self, skip=()):
-        """Refresh button: ask again now (not more than once every STATUS_MIN_GAP s per station)."""
-        for s in list(self.stations.values()):
-            if not s.legacy and time.time() - s.checked >= STATUS_MIN_GAP:
-                s.checked, s.fails = 0, 0
+        """Refresh button: ask every station again now, silent ones too (not more than once every STATUS_MIN_GAP s
+        per station): favourites, on air, off air, then those that did not reply. Returns how many."""
+        now = time.time()
+        todo = sorted((s for s in list(self.stations.values())
+                       if not s.legacy and s.call_id not in skip and now - s.checked >= STATUS_MIN_GAP),
+                      key=lambda s: (s.now_playing == "no reply", not s.fav, not s.on_air, (s.name or "?").casefold()))
+        with self._busy_lock:
+            self.round = {"todo": [s.call_id for s in todo], "total": len(todo), "done": 0, "now": "",
+                          "on": 0, "off": 0, "silent": 0} if todo else None
+        self.note = ("", 0) if todo else ("Already up to date", time.monotonic() + 8)
         self.poll(skip)
+        return len(todo)
 
-    def _check(self, s):
+    def stop_refresh(self, note="Refresh stopped"):
+        """The one being asked ends by itself."""
+        with self._busy_lock:
+            self.round = None
+        self.note = (note, time.monotonic() + 8)
+
+    def refresh_state(self):
+        """For the window: (text or "", share done 0..1 or None when no Refresh is going on, Call ID being asked)."""
+        r = self.round
+        if r and r["done"] >= r["total"]:
+            parts = [f"{r[k]} {t}" for k, t in (("on", "on air"), ("off", "off air"), ("silent", "no reply")) if r[k]]
+            self.stop_refresh("Done: " + (", ".join(parts) or "nothing to ask"))
+            r = None
+        if r:
+            now = self.stations.get(r["now"])
+            return (f"Checking {min(r['done'] + 1, r['total'])}/{r['total']}" + (f": {now.name or now.call_id}" if now else ""),
+                    r["done"] / r["total"], r["now"])
+        return (self.note[0] if time.monotonic() < self.note[1] else ""), None, ""
+
+    def _check(self, s, r=None):
         try:
             # first failure only: later tries already ask a fresh path, no extra path requests for dead stations
             st = ask_status(s.call_id, drop_stale=s.now_playing != "no reply")
@@ -956,8 +1080,11 @@ class Directory:
             elif st is None:
                 if s.on_air or s.listeners or s.now_playing != "no reply":
                     RNS.log(f"Station {s.name or s.call_id}: no reply to status", RNS.LOG_INFO)
+                silent = s.on_air and s.heard and time.time() - s.heard > STATUS_WINDOW
                 s.on_air, s.listeners, s.now_playing = False, None, "no reply"
                 s.set_air(False)
+                if silent:
+                    s.off_since = s.heard  # off since last heard: Forget stations off air drops it in time
                 s.fails += 1
             else:
                 s.on_air, s.listeners = bool(st.get("air")), _num(st.get("l"))
@@ -974,6 +1101,11 @@ class Directory:
         finally:
             with self._busy_lock:
                 self._busy.discard(s.call_id)
+                self._force.discard(s.call_id)
+                if r:
+                    r["done"] += 1
+                    r["now"] = ""
+                    r["on" if s.on_air else "silent" if s.now_playing == "no reply" else "off"] += 1
 
     def add(self, call_id):
         """A Call ID typed in (seen on a map, announce never heard here): listed now, name and state asked at once.
@@ -989,6 +1121,18 @@ class Directory:
         if callable(self.on_change):
             self.on_change()
         return True
+
+    def mark_no_reply(self, call_id):
+        """Tuning in failed: shown off ("no reply") and its state asked again at the next round, so a station
+        that is really on air comes back by itself."""
+        s = self.stations.get(call_id)
+        if s:
+            s.no_answer = time.time()  # if its status still says on air: shown "ON - No reply"
+        if s and (s.on_air or s.now_playing != "no reply"):
+            s.on_air, s.listeners, s.now_playing = False, None, "no reply"
+            s.set_air(False)
+            s.checked, s.fails = 0, 0
+            self.save()
 
     def mark_off(self, call_id):
         """The station hung up or refused us: show it off air until it announces again."""
@@ -1804,7 +1948,7 @@ SCAN_START_S = 15  # a station that does not start playing in this time is skipp
 
 
 class Scan:
-    """Terminal player scan: every station on air in turn, by name, sec seconds of real listening each."""
+    """Terminal player scan: every station in turn, by name, sec seconds of real listening each."""
 
     def __init__(self, directory, sec):
         self.dir, self.sec = directory, sec
@@ -1815,7 +1959,7 @@ class Scan:
         t = time.time()
         while True:
             self.dir.poll((cur,))
-            on = sorted((s for s in list(self.dir.stations.values()) if s.on_air and official_version(s.version)),
+            on = sorted((s for s in list(self.dir.stations.values()) if official_version(s.version)),
                         key=lambda s: ((s.name or "").lower(), s.call_id))
             others = [s for s in on if s.call_id != cur]
             if others or time.time() - t > wait:
@@ -1848,7 +1992,7 @@ class Scan:
         nxt = self.pick(cur, wait=0)
         if nxt:
             return nxt
-        # nothing else on air: stay; a station that dropped is called again every SCAN_START_S
+        # no other station: stay; a station that dropped is called again every SCAN_START_S
         playing = snap["state"] == "playing" and snap["player"] == "playing"
         self.since, self.heard = now, now if playing else None
         if not playing and now >= self.retry_at:
@@ -1858,6 +2002,8 @@ class Scan:
 
 
 def main():
+    import launch
+    launch.std_replace()
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description="Listen to a radio-lxst station")
     ap.add_argument("call_id", nargs="?", help="station Call ID (identity hash)")
@@ -1874,7 +2020,7 @@ def main():
     ap.add_argument("--cmd", default=None, help="send a command to the station (help, info, status, link, "
                                                  "subscribe, unsubscribe) and print the reply")
     ap.add_argument("--scan", type=int, metavar="SEC", default=0,
-                    help="every station on air in turn, SEC seconds each (from the Call ID, or the first by name)")
+                    help="every station in turn, SEC seconds each (from the Call ID, or the first by name)")
     ap.add_argument("--rnsconfig", default=None)
     a = ap.parse_args()
     lock = lock_storage(os.path.join(here, "storage"))

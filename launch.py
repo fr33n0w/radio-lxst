@@ -1,10 +1,11 @@
 """How a radio-lxst program starts another one: python + the script from the sources, the same exe + a name compiled."""
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 COMPILED = "__compiled__" in globals() or bool(getattr(sys, "frozen", False))
-VERSION = "1.0"  # the same as radio_lxst.__version__ (sync_publish checks it)
+VERSION = "1.1"  # the same as radio_lxst.__version__ (sync_publish checks it)
 if COMPILED and sys.platform.startswith("linux") and not os.path.isfile(sys.executable or ""):
     sys.executable = os.path.realpath("/proc/self/exe")  # Nuitka: <dist>/python until multiprocessing is imported
 if COMPILED and sys.platform.startswith("linux"):
@@ -21,6 +22,7 @@ APPS = {
     "client": ("radio_client.py",),
     "stamp": ("client_lxmf.py", "--stamp"),
     "bpm-json": ("bpm.py", "--json"),
+    "vis": ("vis_gl.py",),  # the visualizer window on the graphics card
     "rnsd": ("RNS.Utilities.rnsd",),  # Reticulum's own programs, inside the exe too
     "rnstatus": ("RNS.Utilities.rnstatus",),
 }
@@ -41,6 +43,15 @@ def std_to_nul():
         if h in (None, 0, 2 ** 64 - 1) or k.GetFileType(ctypes.c_void_p(h)) == 0:
             fd = os.open(os.devnull, mode)
             k.SetStdHandle(std, ctypes.c_void_p(msvcrt.get_osfhandle(fd)))
+
+
+def std_replace():
+    """Output to a file or pipe with a narrow codepage (cp1252): letters it lacks become ?, no crash."""
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
 
 
 def cmd(name, *args):

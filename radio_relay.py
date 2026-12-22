@@ -8,6 +8,7 @@ Its own folder relay/ (settings.json, storage/ with its identity): a station on 
 import argparse
 import json
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import queue
 import subprocess
 import sys

@@ -2,6 +2,7 @@
 # radio-lxst client GUI: station list + player, same look as the server console.
 
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # numpy: one BLAS thread, not ~350 MB reserved per process
 import re
 import sys
 import json
@@ -10,6 +11,7 @@ import queue
 import random
 import threading
 import faulthandler
+import numpy as np
 import tkinter as tk
 from tkinter import ttk
 
@@ -17,6 +19,10 @@ import RNS
 import radio_client as rc
 import client_lxmf
 import listener_stats as lstats
+import plugins
+import plugins_tab
+import vis_gl
+import vis_window
 import ui_common
 # theme before the names below are taken: it applies at start
 ui_common.apply_theme(ui_common.theme_from(os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else
@@ -34,6 +40,10 @@ DEFAULTS = {"call_id": "", "quality": "SHQ", "volume_db": 0.0, "buffer_s": 3.0, 
             "nick": "", "reconnect": True, "spectrum": True, "waveform": False, "chat_on": False, "chat_hub": "", "chat_room": "", "chat_nick": "",
             "chat_hubs": [], "chat_size": ui_common.CHAT_SIZE, "forget_off": True, "forget_hours": 6,
             "lyrics": False, "lyrics_mode": "band", "lyrics_offset": 0.0, "show_unofficial": False, "scan_s": 10}
+STATION_SHOWS = ("All", "On air", "Favourites", "Subscribed", "With listeners")
+# first click on a header: most first for counts and on/off columns, A-Z for text, newest for Heard
+SORT_DESC_FIRST = {"fav", "air", "sub", "lst", "kbps", "heard"}
+VIS_PLACES = ("window", "display")  # where the visualizer plugin on is shown
 COLOURS = ("BG", "EDGE", "LCD", "LCD_DIM", "LCD_BG", "AMBER", "RED", "DIM")  # taken from ui_common by name
 
 
@@ -115,6 +125,15 @@ class App:
         self.client = rc.Client(rc.load_identity(self.s["identity"]), float(self.s["buffer_s"]),
                                 self.s["device"] or None, nick=self.s.get("nick", ""))
         self.client.cover_dir = os.path.join(HERE, "storage", "covers_cache")
+        self.plugins = plugins.Host("", "player", rc.SAMPLE_RATE, log=self.log)
+        plugins_tab.first_folder(plugins.default_folder(SETTINGS))
+        self.plugins.open(plugins.default_folder(SETTINGS), self.s)
+        self.plugins.now = self._plugin_now
+        self.client.player.plugins = self.plugins
+        self.vis = None
+        self._gl_fail = None  # why OpenGL did not start, once it failed
+        self._vis_pop = False  # the display's visualizer opened in the window by a click
+        self.vis_off = None  # OpenGL process drawing a GPU visualizer for the display
         self.dir.on_heard = self.client.station_back
         self.cmds = None
         self.cmds_wait = "preparing the LXMF address..."
@@ -180,7 +199,7 @@ class App:
 
         lcd_wrap = tk.Frame(r, bg=EDGE, padx=2, pady=2)
         lcd_wrap.pack(fill="x", padx=8, pady=6)
-        self.lcd = tk.Canvas(lcd_wrap, height=ui_common.px(self._lcd_h()), bg=LCD_BG, highlightthickness=0)
+        self.lcd = ui_common.LcdCanvas(lcd_wrap, height=ui_common.px(self._lcd_h()), bg=LCD_BG, highlightthickness=0)
         self.lcd.wide = True  # badge and VU fill their columns
         self.lcd.pack(fill="x")
 
@@ -207,7 +226,7 @@ class App:
             if icon == "scan":
                 self.b_scan = b
                 self.root.bind("<KeyPress-c>", self.toggle_scan)
-                ui_common.tooltip(b, lambda: f"Every station on air in turn, {self._scan_s()} s each (key c)")
+                ui_common.tooltip(b, lambda: f"Every station in turn, {self._scan_s()} s each, Next skips ahead (key c)")
                 self.v_scan = tk.StringVar(value=str(self._scan_s()))
                 cb = ttk.Combobox(bar, textvariable=self.v_scan, values=SCAN_STEPS, width=3, state="readonly")
                 cb.pack(side="left", padx=(0, 2))
@@ -306,6 +325,14 @@ class App:
         rc.LOG_STALLS[0] = self.v_stalls.get()
         self.logbox = LogBox(f)
         nb.add(f, text="Log")
+        self.ptab = plugins_tab.PluginsTab(nb, lambda: self.plugins, self.s, self._changed, self.log, "player")
+        nb.add(self.ptab.frame, text="Plugins")
+        self.v_vis_place = tk.StringVar(value=self.s.get("vis_place") if self.s.get("vis_place") in VIS_PLACES else "window")
+        cb = ttk.Combobox(self.ptab.btns, textvariable=self.v_vis_place, values=VIS_PLACES, state="readonly", width=8)
+        cb.pack(side="right")
+        ttk.Label(self.ptab.btns, text="Visualizer in").pack(side="right", padx=(10, 4))
+        cb.bind("<<ComboboxSelected>>", lambda e: (self.s.__setitem__("vis_place", self.v_vis_place.get()), self._changed()))
+        ui_common.tooltip(cb, "window: its own window (double click = full screen); display: in place of the spectrum")
         nb.add(about_tab(nb, "radio-lxst player", rc.__version__, "client"), text="About")
 
         # usage in its own label beside status, as in the station
@@ -326,6 +353,10 @@ class App:
         self.lcd.tag_bind("cid", "<Button-1>", lambda ev: self.snap["call_id"] and
                           self.copied("Call ID", self.snap["call_id"]))
         self.lcd.tag_bind("trk", "<Button-1>", self._toggle_info)  # the track row: album, year, genre on / off
+        self.lcd.tag_bind("visimg", "<Button-1>", lambda ev: self._vis_popout())  # visualizer in the display: big
+        self.lcd.tag_bind("visimg", "<Enter>", lambda ev: self.lcd.configure(
+            cursor="hand2" if self.plugins.vis and self.plugins.vis.place != "display" else ""))
+        self.lcd.tag_bind("visimg", "<Leave>", lambda ev: self.lcd.configure(cursor=""))
         # click on the logo / cover: the picture big (HD asked to the station)
         self.lcd.tag_bind("pic_lg", "<Button-1>", lambda ev: self._zoom("lg"))
         self.lcd.tag_bind("pic_cv", "<Button-1>", lambda ev: self._zoom("cv"))
@@ -344,22 +375,51 @@ class App:
                         ("q", "Quality", 55), ("rx", "Receiving", 120), ("kbps", "kbit/s", 50),
                         ("np", "Now playing", 95), ("cid", "Call ID", 255), ("hops", "Hops", 40), ("ver", "Version", 55),
                         ("heard", "Heard", 54)):
-            self.tree.heading(c, text=t)
+            self.tree.heading(c, text=t, command=lambda c=c: self._sort_by(c))
             self.tree.column(c, width=w, anchor="center" if c == "fav" else "e" if c in ("lst", "hops", "kbps")
                              else "w")
+        self.head_text = {c: self.tree.heading(c, "text") for c in cols}
+        find = ttk.Frame(f)
+        find.pack(side="top", fill="x", pady=(0, 3))
+        self.st_bar = tk.Frame(f, height=3, bg=BG)  # progress of Refresh, always there: the list does not move
+        self.st_bar.pack(side="top", fill="x", pady=(0, 3))
+        self.st_fill = tk.Frame(self.st_bar, bg=LCD)
+        ttk.Label(find, text="Search").pack(side="left")
+        self.v_st_find = tk.StringVar()
+        e = ttk.Entry(find, textvariable=self.v_st_find, width=30)
+        e.pack(side="left", padx=(6, 2))
+        e.bind("<Escape>", lambda ev: self.v_st_find.set(""))
+        ttk.Button(find, text="✕", width=3, command=lambda: self.v_st_find.set("")).pack(side="left")
+        ttk.Label(find, text="Show").pack(side="left", padx=(16, 6))
+        show = self.s.get("stations_show")
+        self.v_st_show = tk.StringVar(value=show if show in STATION_SHOWS else STATION_SHOWS[0])
+        ttk.Combobox(find, textvariable=self.v_st_show, values=STATION_SHOWS, state="readonly", width=14).pack(side="left")
+        self.st_count = ttk.Label(find, text="", style="Dim.TLabel")
+        self.st_count.pack(side="left", padx=(12, 0))
+        ui_common.tooltip(e, "Name, now playing or Call ID; more words: all of them. Click a column header to sort, "
+                             "again to reverse, a third time for the usual order")
+        self.v_st_find.trace_add("write", lambda *a: self._refill_stations())
+        self.v_st_show.trace_add("write", lambda *a: self._show_changed())
+        sort = self.s.get("stations_sort")
+        self.st_sort = tuple(sort) if isinstance(sort, list) and len(sort) == 2 and sort[0] in cols else None
+        self._sort_heads()
         box.pack(fill="both", expand=True)
         self.tree.bind("<Double-Button-1>", self._tune_clicked)
         self.tree.bind("<Button-1>", self._star_clicked, add="+")
         self.tree.bind("<Button-3>", self._station_menu)
         self.tree.bind("<Control-c>", lambda ev: self._copy_selected())
         ui_common.keep_columns(self.tree, self.s, "stations_fit", self._changed,
-                               cap={"np": 260})  # after the bindings above
+                               cap={"name": 260, "np": 260})  # after the bindings above
+        ui_common.cell_tip(self.tree, "name")  # long names: whole text on hover
+        ui_common.cell_tip(self.tree, "np")
         row = ttk.Frame(f)  # before the list: a short tab squeezes the list, not the buttons
         row.pack(side="bottom", fill="x", pady=(6, 0), before=box)
         ttk.Button(row, text="Listen", command=lambda: self._tune_selected("Listen button")).pack(side="left")
         ttk.Button(row, text="Copy Call ID", command=self._copy_selected).pack(side="left", padx=6)
         ttk.Button(row, text="Forget", command=self._forget_selected).pack(side="left")
-        ttk.Button(row, text="Refresh", command=lambda: self.dir.refresh(self._playing_cid())).pack(side="left", padx=6)
+        self.b_refresh = ttk.Button(row, text="Refresh", width=8, command=self._refresh_clicked)
+        self.b_refresh.pack(side="left", padx=6)
+        ui_common.tooltip(self.b_refresh, "Ask every station for its state now, one at a time")
         self.v_auto = tk.BooleanVar(value=bool(self.s.get("autoplay")))
         ttk.Checkbutton(row, text="Play last station at start", variable=self.v_auto).pack(side="right")
         self.v_auto.trace_add("write", lambda *a: self._changed())
@@ -394,6 +454,26 @@ class App:
         fg.pack(in_=row, side="right", padx=(0, 10))
         f.bind("<Configure>", place_forget_row, add="+")
         return f
+
+    def _refresh_clicked(self):
+        if self.dir.round:
+            self.dir.stop_refresh()
+        else:
+            self.dir.refresh(self._playing_cid())
+        self.dir_dirty = True
+
+    def _refresh_state(self, count):
+        """Refresh going on: which station, how many, the thin bar; count = the usual text of that label."""
+        text, done, asking = self.dir.refresh_state()
+        if done is None:
+            self.st_fill.place_forget()
+        else:
+            self.st_fill.place(x=0, y=0, relheight=1, relwidth=done)
+        self.st_count.configure(text=text or count, foreground=DIM if not text else LCD if done is None else AMBER)
+        self.b_refresh.configure(text="Refresh" if done is None else "Stop")
+        self.tree.tag_configure("asking", foreground=AMBER)
+        self.tree.tag_configure("tuning", foreground=ui_common.CYAN)
+        return asking
 
     def _forget_hours(self):
         try:
@@ -565,6 +645,7 @@ class App:
         row.pack(side="bottom", fill="x", pady=(4, 0), before=self.ch_box)
         self.v_ch_say = tk.StringVar()
         entry = ttk.Entry(row, textvariable=self.v_ch_say)
+        ui_common.cap_entry(entry)
         entry.pack(side="left", fill="x", expand=True)
         entry.bind("<Return>", lambda e: self._chat_send())
         ttk.Button(row, text="Send", command=self._chat_send).pack(side="left", padx=(6, 0))
@@ -716,6 +797,7 @@ class App:
         e.bind("<Return>", lambda ev: self._send_admin())
         e.bind("<Down>", lambda ev: self.admin_drop.show())
         self.admin_entry = e
+        ui_common.cap_entry(e)  # a very long paste would freeze the Entry
         ttk.Button(self.cmd_admin, text="Commands ▾", command=lambda: self.admin_drop.toggle()).pack(side="left", padx=(0, 4))
         ttk.Button(self.cmd_admin, text="Send", command=self._send_admin).pack(side="left")
         self.cmd_admin_on = False
@@ -896,11 +978,19 @@ class App:
 
     def _fill_stations(self, snap):
         playing = snap["call_id"] if snap["state"] == "playing" else None
+        tune_text = rc.tuning_text(snap)  # the station being tuned in: its row shows how it goes
+        tuning = snap["call_id"] if tune_text else None
         subbed = (lambda cid: self.cmds.subscribed(cid)) if self.cmds else (lambda cid: False)
         # favourites first (on or off air), then on air, then off air: subscribed, then the others, by name
         order = sorted(self._listed(),
                        key=lambda s: (not s.fav, not s.fav and not s.on_air, not s.fav and not subbed(s.call_id),
                                       (s.name or "?").casefold(), s.call_id))
+        if self.st_sort:
+            order = self._sorted(order, snap, subbed)
+        total = len(order)
+        order = [s for s in order if s.call_id in (playing, tuning) or self._shown(s, subbed)]
+        asking = self._refresh_state(f"{len(order)} of {total} stations" if len(order) != total else
+                                     f"{total} station{'' if total == 1 else 's'}")
         self._fav_last = next((s.call_id for s in reversed(order) if s.fav), None)
         self._fav_next = next((s.call_id for s in order if not s.fav), None)
         keep = set()
@@ -909,7 +999,7 @@ class App:
             me = st.call_id == playing  # what we get only on the station we listen to
             rx = ", ".join(x for x in (snap["q"].replace("Audio, ", ""),
                                         f"{snap['ms']} ms" if snap["ms"] else "") if x) if me else ""
-            vals = ("★" if st.fav else "☆", st.name or "?", "ON" if st.on_air else "off",
+            vals = ("★" if st.fav else "☆", st.name or "?", tune_text if st.call_id == tuning else st.air_text,
                     "✓" if subbed(st.call_id) else "", st.listeners_text, st.quality, rx,
                     f"{snap['kbps']:.1f}" if me else "", st.now_playing, st.call_id,
                     hops if hops is not None else "", st.version, ago(st.heard))
@@ -919,6 +1009,9 @@ class App:
                     self.tree.item(st.call_id, values=vals)
             else:
                 self.tree.insert("", "end", iid=st.call_id, values=vals)
+            tag = ("tuning",) if st.call_id == tuning else ("asking",) if st.call_id == asking else ()
+            if tuple(self.tree.item(st.call_id, "tags")) != tag:
+                self.tree.item(st.call_id, tags=tag)
             if self.tree.index(st.call_id) != len(keep):
                 self.tree.move(st.call_id, "", len(keep))
             keep.add(st.call_id)
@@ -930,6 +1023,86 @@ class App:
                 self.tree.selection_add(cid)
         self.sel_back = ()
         self._place_fav_line()
+
+    def _sort_key(self, col, s, snap, subbed):
+        """Value of a column for sorting; None = empty, always at the bottom."""
+        if col == "fav":
+            return int(s.fav)
+        if col == "name":
+            return (s.name or "").casefold() or None
+        if col == "air":
+            return int(bool(s.on_air))
+        if col == "sub":
+            return int(bool(subbed(s.call_id)))
+        if col == "lst":
+            return s.listeners
+        if col == "q":
+            return s.quality or None
+        if col in ("rx", "kbps"):
+            return (snap.get("kbps") or 0) if snap.get("state") == "playing" and snap.get("call_id") == s.call_id else None
+        if col == "np":
+            return (s.now_playing or "").casefold() or None
+        if col == "cid":
+            return s.call_id
+        if col == "hops":
+            return s.hops
+        if col == "ver":
+            parts = [int(x) if x.isdigit() else 0 for x in str(s.version or "").split("-")[0].split(".")]
+            return tuple(parts) if s.version else None
+        if col == "heard":
+            return s.heard or None
+        return None
+
+    def _sorted(self, order, snap, subbed):
+        """Favourites on top as always, each group by the column clicked (empty values last)."""
+        col, desc = self.st_sort
+        out = []
+        for group in ([s for s in order if s.fav], [s for s in order if not s.fav]):
+            full = [(self._sort_key(col, s, snap, subbed), s) for s in group]
+            vals = sorted([x for x in full if x[0] is not None], key=lambda x: x[0], reverse=desc)
+            out += [s for _, s in vals] + [s for k, s in full if k is None]  # sorted() keeps ties in the usual order
+        return out
+
+    def _shown(self, s, subbed):
+        show = self.v_st_show.get()
+        if (show == "On air" and not s.on_air) or (show == "Favourites" and not s.fav) or \
+                (show == "Subscribed" and not subbed(s.call_id)) or (show == "With listeners" and not s.listeners):
+            return False
+        words = self.v_st_find.get().casefold().split()
+        if not words:
+            return True
+        text = f"{s.name or ''} {s.now_playing or ''} {s.call_id}".casefold()
+        return all(w in text for w in words)
+
+    def _sort_by(self, col):
+        """Header click: sort, again reverse, a third time the usual order."""
+        first = col in SORT_DESC_FIRST
+        if not self.st_sort or self.st_sort[0] != col:
+            self.st_sort = (col, first)
+        elif self.st_sort[1] == first:
+            self.st_sort = (col, not first)
+        else:
+            self.st_sort = None
+        self.s["stations_sort"] = list(self.st_sort) if self.st_sort else None
+        self._sort_heads()
+        self._changed()
+        self._refill_stations()
+
+    def _sort_heads(self):
+        for c, t in self.head_text.items():
+            mark = "" if not self.st_sort or self.st_sort[0] != c else (" ▼" if self.st_sort[1] else " ▲")
+            self.tree.heading(c, text=t + mark)
+
+    def _show_changed(self):
+        self.s["stations_show"] = self.v_st_show.get()
+        self._changed()
+        self._refill_stations()
+
+    def _refill_stations(self):
+        snap = getattr(self, "snap", None)
+        if snap:
+            self._fill_stations(snap)
+            self.tree.yview_moveto(0)
 
     def _place_fav_line(self):
         # on the edge between the last favourite and the next row, only when both are visible
@@ -987,7 +1160,7 @@ class App:
         self._scan_off()
         self.client.hangup()
 
-    # scan: every station on air in turn, scan_s seconds of real listening each
+    # scan: every station in the list in turn, scan_s seconds of real listening each
     def _scan_s(self):
         try:
             return int(self.s.get("scan_s", 10))
@@ -1002,7 +1175,7 @@ class App:
             self.log("Scan off: staying on this station")
             return
         self.scan_on = True
-        self.log(f"Scan on: every station on air, {self._scan_s()} s each")
+        self.log(f"Scan on: every station, {self._scan_s()} s each")
         self._scan_next()
         if self.scan_on:
             self.b_scan.configure(text=" Scan ●")
@@ -1012,10 +1185,14 @@ class App:
             self.scan_on = False
             self.b_scan.configure(text=" Scan")
 
-    def _scan_next(self):
+    def _scan_next(self, why="Scan"):
         self.scan_since, self.scan_heard = time.time(), None
-        if not self.next_station(False, "Scan"):
+        pick = self._pick(False, True)
+        if not pick:
             self._scan_off()
+            return False
+        self._tune_pick(pick, why)
+        return True
 
     def _scan_tick(self, snap):
         if not getattr(self, "scan_on", False):
@@ -1040,26 +1217,35 @@ class App:
                 self.log(f"Hidden station {s.name or '?'} {s.call_id}: unofficial build {s.version}")
         return out
 
-    def next_station(self, pick_random, why=""):
-        # only stations on air, never the one playing; by name, the list itself reorders as stations are heard
+    def _pick(self, pick_random, everyone=False):
+        # by name, never the one playing: Next / Random only on air, the scan every station listed
         cur = self.client.call_id or self.v_call.get().strip().lower()
-        on = sorted((s for s in self._listed() if s.on_air),
+        on = sorted((s for s in self._listed() if everyone or s.on_air),
                     key=lambda s: ((s.name or "").lower(), s.call_id))
         others = [s for s in on if s.call_id != cur]
         if not others:
-            self.flash = ("No other station on air", time.time() + 3)
+            self.flash = ("No other station" if everyone else "No other station on air", time.time() + 3)
             self.status.configure(text=self.flash[0], fg=AMBER)
-            return False
+            return None
         if pick_random:
-            pick = random.choice(others)
-        else:
-            ids = [s.call_id for s in on]
-            pick = on[(ids.index(cur) + 1) % len(on)] if cur in ids else others[0]
+            return random.choice(others)
+        ids = [s.call_id for s in on]
+        return on[(ids.index(cur) + 1) % len(on)] if cur in ids else others[0]
+
+    def _tune_pick(self, pick, why):
         self.v_call.set(pick.call_id)
         if self.tree.exists(pick.call_id):
             self.tree.selection_set(pick.call_id)
             self.tree.see(pick.call_id)
-        self.play(why or ("Random button" if pick_random else "Next button"))
+        self.play(why)
+
+    def next_station(self, pick_random, why=""):
+        if getattr(self, "scan_on", False) and not pick_random:
+            return self._scan_next("Scan, Next button")  # the next one now, the scan goes on
+        pick = self._pick(pick_random)
+        if not pick:
+            return False
+        self._tune_pick(pick, why or ("Random button" if pick_random else "Next button"))
         return True
 
     def vote(self, v):
@@ -1391,8 +1577,103 @@ class App:
         if what:
             self.log("Audio: " + ", ".join(what) + f" (total drops {now[0]}, card {now[1]}, full {now[2]}, lost {now[3]})")
 
+    def _plugin_now(self):
+        """What event plugins get: the station and track heard now."""
+        s = self.client.snapshot()
+        on = s["state"] == "playing"
+        return {"on_air": on, "station": s["name"] or "" if on else "", "track": s["track"] or "" if on else "",
+                "call_id": s["call_id"] if on else "", "info": {}, "cover": self._plugin_cover(s) if on else None}
+
+    def _plugin_cover(self, s):
+        """The track's cover, else the station logo: uint8 (h, w, 3) or None; unpacked once per picture."""
+        import covers
+        h = s.get("cv") or s.get("lg")
+        old = getattr(self, "_pl_cover", (None, None))
+        if h == old[0]:
+            return old[1]
+        d = self.client.picture(h) if h else None
+        if h and d is None:
+            return None  # asked to the station: tried again next time
+        frames = covers.unpack(d) if d else []
+        self._pl_cover = (h, frames[0][0] if frames else None)
+        return self._pl_cover[1]
+
+    def _vis_follow(self):
+        """The visualizer window is open while a visualizer plugin is on; closing it turns that one off.
+        OpenGL window first (sharp at any size); the Tk one when OpenGL does not start."""
+        on = self.plugins.vis
+        if on and on.gpu and self._gl_fail is not None:
+            self.plugins.set_on(self.s, on.file, False)
+            on.error = f"needs OpenGL: {self._gl_fail}"[:200]
+            self._changed()
+            on = None
+        display_only = on is not None and on.place == "display"
+        if not self.plugins.vis or display_only or self.s.get("vis_place", "window") == "window":
+            self._vis_pop = False
+        in_display = on is not None and (display_only or self.s.get("vis_place", "window") != "window") and not self._vis_pop
+        # a GPU visualizer in the display: drawn by the OpenGL process off screen
+        want_off = in_display and on.gpu
+        if want_off and self.vis_off is None:
+            pl = self.client.player
+            self.vis_off = vis_gl.GLVis(self.root, self.plugins, lambda: pl.spec_frame if pl.state == "playing" else None,
+                                        "", lambda: setattr(self, "vis_off", None), self._vis_nogl, self._vis_error,
+                                        offscreen=True)
+        elif not want_off and self.vis_off is not None:
+            v, self.vis_off = self.vis_off, None
+            v.close()
+        if in_display:
+            on = None  # drawn in the display instead
+        title = f"{on.name} - radio-lxst player" if on else ""
+        if on and self.vis is None:
+            pl = self.client.player
+            frame = lambda: pl.spec_frame if pl.state == "playing" else None  # noqa: E731
+            if self._gl_fail is None:
+                self.vis = vis_gl.GLVis(self.root, self.plugins, frame, title, self._vis_closed, self._vis_nogl,
+                                        self._vis_error)
+            else:
+                self.vis = vis_window.VisWindow(self.root, self.plugins, frame, title, self._vis_closed)
+                set_icon(self.vis.win, "client")
+        elif not on and self.vis is not None:
+            v, self.vis = self.vis, None
+            v.on_close = lambda: None
+            v.close()
+        elif on and self.vis is not None:
+            self.vis.set_title(title)
+
+    def _vis_nogl(self, why):
+        """OpenGL did not start: the Tk window from now on (GPU visualizers off)."""
+        self._gl_fail = why or "no OpenGL"
+        self.log(f"Visualizer: OpenGL not available ({self._gl_fail}), using the plain window")
+        self.vis = None
+        if self.vis_off is not None:
+            v, self.vis_off = self.vis_off, None
+            v.close()
+        self._vis_follow()
+
+    def _vis_error(self, p, why):
+        self.plugins._off(p, why)
+        self.log(f"Plugin {p.name} off: {why}")
+        self._changed()
+
+    def _vis_popout(self):
+        """Visualizer in the display clicked: the same one in the window, back in the display when it closes."""
+        if self.plugins.vis is not None and self.plugins.vis.place != "display" and self.vis is None:
+            self._vis_pop = True
+            self._vis_follow()
+
+    def _vis_closed(self):
+        self.vis = None
+        if self._vis_pop:  # opened from the display: back there, still on
+            self._vis_pop = False
+            return
+        v = self.plugins.vis
+        if v and (v.gpu or self.s.get("vis_place", "window") == "window"):
+            self.plugins.set_on(self.s, self.plugins.vis.file, False)
+            self._changed()
+
     def _update(self):
         try:
+            self._vis_follow()
             self._update_once()
         except Exception:
             self._gui_error(*sys.exc_info())
@@ -1415,13 +1696,15 @@ class App:
             lv = max((r[1 + i] for r in rows), default=0.0) if snap["player"] == "playing" else 0.0
             self.vu[i] = lv if lv > self.vu[i] else self.vu[i] * 0.8
         self.lyr.tick(snap)
-        self._draw_lcd()
+        if self.lcd.winfo_viewable():  # minimised: no display, no spectrum FFT
+            self._draw_lcd()
         self._votes_refresh(snap)
         self._social_refresh(snap)
 
         if self.tick % 500 == 1:  # about once a minute, also right after the start
             self._forget_off()
-        if self.tick % 8 == 0:
+        # minimised: nobody reads the list, only a Refresh going on is finished
+        if self.tick % 8 == 0 and (self.dir.round or self.root.state() != "iconic"):
             self.dir.poll(self._playing_cid())
             self.mystats.tick(snap, list(self.dir.stations.values()))
             self._mystats_refresh()
@@ -1436,17 +1719,21 @@ class App:
                 # keep the list in step with what the station tells us in the call
                 st.name = snap["name"] or st.name
                 st.listeners, st.now_playing, st.heard = snap["listeners"], snap["track"], time.time()
-                st.on_air, st.slots = True, snap["slots"]
+                st.on_air, st.slots, st.no_answer = True, snap["slots"], 0
                 st.set_air(True)
                 st.kbps = snap["kb"] or st.kbps
                 st.version = snap["v"] or st.version
             gone = snap["state"] == "ended" or (snap["state"] == "failed" and
                                                  snap["message"] in ("station off air", "station offline"))
+            failed = snap["state"] == "failed" and not gone  # no path, no answer, retries over
             if st and gone and self._marked_off != st.call_id:
                 # once per hang up: later status answers (station back on air) must not be undone
                 self._marked_off = st.call_id
                 self.dir.mark_off(st.call_id)
-            if not gone:
+            elif st and failed and self._marked_off != st.call_id:
+                self._marked_off = st.call_id
+                self.dir.mark_no_reply(st.call_id)
+            if not gone and not failed:
                 self._marked_off = None
             self._fill_stations(snap)
             self.cmd_box.configure(values=self._cmd_choices())
@@ -1545,8 +1832,10 @@ class App:
 
     def _draw_spectrum(self, c, w, text_rows, frame, on):
         """Analyser in the free space right of the first text rows, left of BUF / VOL / OUT. Off = no FFT, nothing drawn."""
-        from tkinter import font as tkfont
-        if not self.v_spectrum.get():
+        v = self.plugins.vis
+        in_lcd = (v is not None and (self.s.get("vis_place") == "display" or v.place == "display") and not self._vis_pop
+                  and (not v.gpu or self.vis_off is not None))
+        if not self.v_spectrum.get() and not in_lcd:
             return
         if not hasattr(self, "spectrum"):
             self.spectrum = ui_common.Spectrum(rc.SAMPLE_RATE)
@@ -1556,18 +1845,43 @@ class App:
         self._spec_x0 = (w, x0)
         title = getattr(self, "_name_shown", "radio-lxst")
         top = ui_common.spectrum_top(title, x0 - getattr(self, "_tx", 12) + 12)
-        self.spectrum.draw(c, x0, top, values_x(w) - 10, ui_common.BAND_Y - 4, frame, on)
+        x1, y1 = values_x(w) - 10, ui_common.BAND_Y - 4
+        if in_lcd:
+            self._draw_vis(c, int(x0), int(top), int(x1), int(y1), frame if on else None)
+        else:
+            self.spectrum.draw(c, x0, top, x1, y1, frame, on)
         return x0, top
+
+    def _draw_vis(self, c, x0, y0, x1, y1, frame):
+        """The visualizer plugin in the spectrum's place, drawn at the display's own size."""
+        iw, ih = max(16, x1 - x0), max(9, y1 - y0)
+        if self.plugins.vis is not None and self.plugins.vis.gpu:
+            g = self.vis_off
+            if g is None:
+                return
+            g.set_size(iw, ih)
+            if not g.pix or g.pix[:2] != (iw, ih):
+                return
+            self._vis_photo = tk.PhotoImage(master=self.root, data=b"P6 %d %d 255\n" % (iw, ih) + g.pix[2], format="PPM")
+            c.create_image(x0, y0, image=self._vis_photo, anchor="nw", tags=("visimg",))
+            return
+        img = getattr(self, "_vis_img", None)
+        if img is None or img.shape[:2] != (ih, iw):
+            img = self._vis_img = np.zeros((ih, iw, 3), np.uint8)
+        if not self.plugins.draw(img, frame):
+            return
+        self._vis_photo = tk.PhotoImage(master=self.root, data=b"P6 %d %d 255\n" % (iw, ih) + img.tobytes(), format="PPM")
+        c.create_image(x0, y0, image=self._vis_photo, anchor="nw", tags=("visimg",))
 
     def _draw_track(self, c, y, x1, s, active):
         track, info = s["track"], s.get("info")
         if info and track and self.s.get("track_info"):
             track = f"{track}  |  {info}"
-        last = (c.find_all() or (0,))[-1]
-        ui_common.draw_track(c, y, x1, track, s.get("show"), active, self.tick // 2)
-        for item in c.find_all():
-            if item > last:
-                c.addtag_withtag("trk", item)
+        c.add_tags = ("trk",)
+        try:
+            ui_common.draw_track(c, y, x1, track, s.get("show"), active, self.tick // 2)
+        finally:
+            c.add_tags = ()
 
     def _toggle_info(self, ev=None):
         on = not self.s.get("track_info")
@@ -1587,7 +1901,7 @@ class App:
     def _paint_lcd(self):
         """The display at 100%: _draw_lcd grows it to the UI size."""
         c = self.lcd
-        c.delete("all")
+        c.begin()
         w, h = ui_common.lcd_size(c, self._lcd_h())
         s = self.snap
         state = s["player"] if s["state"] == "playing" else s["state"]

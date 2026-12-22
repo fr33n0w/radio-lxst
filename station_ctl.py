@@ -19,6 +19,8 @@ import RNS
 import radio_lxst as rl
 import bpm as bpmdet
 import master as mastering
+import plugins
+import filecheck
 import station_lxmf as sl
 import station_stats
 import station_schedule as sched
@@ -38,12 +40,13 @@ DEFAULTS = {
     "lxmf_on": True, "lxmf_every_h": 3, "lxmf_admin": True, "slots": 0, "remote_shutdown": False,
     "fade_on": False, "fade_s": 3, "mix_on": False, "mix_s": 5, "trim_silence": False, "beat_on": False, "beat_n": 32,
     "loop_out": False, "loop_in": False, "loop_n": 8, "loop_times": 4,
-    "jingle_on": False, "jingle_folder": "", "jingle_every": 4, "jingle_min": 30, "jingle_order": "name", "jingle_show": True,
+    "jingle_on": False, "jingle_folder": "", "jingle_every": 4, "jingle_min": 30, "jingle_order": "name", "jingle_show": True, "jingle_fade": "tracks",
     "confirm_play": False, "phone_60": True, "norm_on": False, "norm_lufs": -14,
     "page_node": False, "page_name": "", "page_file_on": False, "page_file": "", "page_about": "", "page_custom": False,
     "page_colors": "Sunset", "page_stats": True, "page_top": False, "page_chat": True, "page_center_all": False, "page_ifaces": {}, "page_announce_min": 360,
     "chat_on": False, "chat_hub": "", "chat_hubs": [], "chat_room": "", "chat_topic": "", "chat_topic_lock": True,
     "chat_np": "off", "chat_np_min": 15, "chat_greet": False, "chat_cmds": True, "chat_size": 11, "spectrum": True,
+    "web_on": False, "web_port": 8580, "web_lan": False, "web_pw": "",
     "announce_120": True,  # file already moved to the 0.8 announce default (radio_lxst.migrate_settings)
     **mastering.DEFAULTS,
 }
@@ -77,6 +80,9 @@ Station
   admin add HASH | admin remove HASH   (set-admin HASH = admin add)
   remote                     what the remote control window may do
   remote shutdown on|off     let it shut the station down (terminal only, never by LXMF)
+  web                        web control page: on or off, address, password set or not
+  web on|off | web port N | web lan on|off   (lan = other computers too, else this one only)
+  web password TEXT          its password (needed to turn it on); web logout = every browser out
   save FILE                  write all settings to FILE (start later with --settings FILE)
   shutdown                   stop the station and quit the program
   quit                       close this connection, the station keeps going
@@ -99,6 +105,7 @@ Folder options (from the next track)
   jingles on|off   jingles every N (1-99 tracks)   jingles order name|random
   jingles folder PATH        audio files played between the tracks (read again as they change)
   jingles show on|off        in the list as tracks (numbered, moved like them), or a clean list
+  jingles fade tracks|short|none   in and out of a jingle: like the tracks, 0.3 s, or a clean cut
   jingles remove N           take out the jingle after track N, or skip the next one there
   jingles add N              a jingle at random from the folder after track N, in the list
   jingles minutes N          stream URL: a jingle every N minutes (1-240), the stream goes down under it
@@ -121,6 +128,7 @@ Playlist (TRACKS = numbers from list, 3-7, 2,5,9 or part of a name)
   reshuffle                  shuffle the list now
   sort KEY [desc]            KEY: name bpm len plays fresh last random
   bpm TRACKS                 analyse the BPM again
+  check [all|stop|TRACKS]    broken files (silent parts, decode errors): not played, ! in list
   rescan                     read the folder again
   confirm on|off             ask before Play now / Next track changes the track on air (GUI)
 Schedule (shows at set times, while on air)
@@ -128,6 +136,8 @@ Schedule (shows at set times, while on air)
   schedule add DAYS HH:MM END PATH [SHOW NAME]   DAYS daily|mon-fri|sat-sun|mon,wed,...;
                              END HH:MM or "end" (when the file / every track of the folder has played)
   schedule remove|on|off N   schedule now N (start it now)   schedule stop (back to the station source)
+  schedule put JSON          add or change a show (what the remote window sends; from afar only paths
+                             in a known folder)
 Output
   volume DB (-24..12)   limiter on|off   ceiling DB (-12..0)   normalize on|off|LUFS (-18..-8)
   show TEXT | show off       transmission name, before the track: "SHOW | track" (live)
@@ -158,6 +168,14 @@ Master out (before volume and limiter, live)
   master export NAME [| DESC]   the chain on now as one line of text, to share
   master import TEXT|FILE    a shared preset: kept and put on air (FILE from the terminal only)
   master delete NAME         one of your own presets
+Plugins (.py files in the plugins folder next to the settings)
+  plugins                    each plugin: on or off, type, name, ms a frame, error
+  plugins on|off NAME        one plugin on or off (audio plugins run after the master, before the limiter)
+  plugins NAME               its settings and their values
+  plugins set NAME KEY VALUE one setting (a number, on|off, one of its choices or a text)
+  plugins apply NAME {JSON}  many settings at once: {"style": "Aurora", "seed": 42}
+  plugins up|down NAME       order of the audio plugins
+  plugins reload             read the folder again (new and changed files)
 Lyrics (of the track on air)
   lyrics                     what the station found and where from, sent to players or not
   lyrics show                the whole text
@@ -184,6 +202,12 @@ Logo and covers (players show them as the station draws them)
   cover logo PATH | cover logo name   a picture (png, jpg, gif, webp) or the station name with the icon (PATH from the terminal only)
   cover fx logo|track EFFECT   lkd, neon, dots, lcd, scan, ansi, original
   cover default PATH | cover default none   picture for tracks without one, else a grey record (PATH from the terminal only)
+  art                          art plugin pictures: kept, backups
+  art keep logo|cover [PLUGIN] keep the logo / cover the art plugin draws now (storage/covers/kept)
+  art set logo|cover [PLUGIN]  keep it and use it now: logo, or cover of the folder on air
+  art kept | art backups       the lists, newest first (N = number in the list, or the file name)
+  art use N logo|default|folder   a kept one becomes logo, default cover or cover of the folder on air
+  art delete N | art restore N    the old picture replaced by use goes to backups: restore puts it back
 NomadNet page
   page                       page state, node address
   page on|off                serve it as a NomadNet node
@@ -218,21 +242,21 @@ Replies (LXMF autoresponder and RRC room lines)
 
 READ_ONLY = {"help", "status", "relay", "id", "listeners", "log", "list", "find", "added", "inputs", "outputs", "replies", "folders",
              "version", "banned"}
-READ_ONLY_BARE = {"relays", "stats", "source", "volume", "name", "show", "hide", "schedule", "transmission", "admin", "page", "chat", "master", "lyrics",
-                  "remote", "votes", "cover", "hearts", "comments"}  # read only without arguments
+READ_ONLY_BARE = {"relays", "stats", "source", "volume", "name", "show", "hide", "schedule", "transmission", "admin", "page", "chat", "master", "lyrics", "plugins",
+                  "remote", "web", "votes", "cover", "hearts", "comments", "check"}  # read only without arguments
 # not by LXMF: quitting, paths on the station's disk, who is admin
-REMOTE_BLOCKED = {"shutdown", "save", "add", "import", "unadd", "admin", "set_admin", "identity", "remote"}
-REMOTE_BARE = {"admin", "remote"}  # blocked only with arguments
+REMOTE_BLOCKED = {"shutdown", "save", "add", "import", "unadd", "admin", "set_admin", "identity", "remote", "web"}
+REMOTE_BARE = {"admin", "remote", "web"}  # blocked only with arguments
 STREAMS = {"watch", "follow", "audiocheck"}  # keep sending until Enter: terminal only
 
 
 HELP_KEYS = {"station": "Station", "source": "Source", "folder": "Folder", "playlist": "Playlist",
              "output": "Output", "schedule": "Schedule", "master": "Master", "page": "NomadNet", "nomadnet": "NomadNet",
-             "chat": "RRC", "rrc": "RRC", "replies": "Replies", "reply": "Replies", "lyrics": "Lyrics", "votes": "Votes", "vote": "Votes",
+             "chat": "RRC", "rrc": "RRC", "replies": "Replies", "reply": "Replies", "lyrics": "Lyrics", "plugins": "Plugins", "plugin": "Plugins", "votes": "Votes", "vote": "Votes",
              "hearts": "Hearts", "comments": "Hearts", "cover": "Logo", "covers": "Logo"}
 HELP_INDEX = ("Station commands by LXMF (admin), one section at a time:\n"
               "  help station   help source   help folder   help playlist   help output\n"
-              "  help schedule   help master   help lyrics   help votes   help hearts   help cover\n"
+              "  help schedule   help master   help plugins   help lyrics   help votes   help hearts   help cover\n"
               "  help page   help chat   help replies\n"
               "Also: info / link / subscribe / unsubscribe")
 
@@ -249,6 +273,21 @@ def help_section(text, key):
         if on:
             out.append(line)
     return "\n".join(out)
+
+
+SECRET_WORDS = ("token", "password", "passwd", "secret", "key", "apikey")
+
+
+def log_line(line):
+    """A command for the log: the value of a plugin's secret setting hidden, at most 300 characters."""
+    w = line.split()
+    if len(w) >= 5 and w[0].lower() == "plugins" and w[1].lower() == "set" \
+            and any(s in w[3].lower() for s in SECRET_WORDS):
+        return " ".join(w[:4] + ["***"])
+    if len(w) >= 3 and w[0].lower() == "web" and w[1].lower() == "password":
+        return "web password ***"
+    line = line.strip()
+    return line if len(line) <= 300 else line[:300] + "..."
 
 
 def remote_help(header=True):
@@ -284,6 +323,16 @@ def _unquote(t):
     """One pair of outer quotes off: a word with spaces comes quoted from --ctl."""
     t = (t or "").strip()
     return t[1:-1].strip() if len(t) > 1 and t[0] == t[-1] and t[0] in ("'", '"') else t
+
+
+def _json_dict(t):
+    try:
+        d = json.loads(t)
+    except ValueError:
+        d = None
+    if not isinstance(d, dict):
+        raise CtlError('settings as {"name": value, ...}')
+    return d
 
 
 def _onoff(v):
@@ -348,6 +397,7 @@ class Station:
         self.pl_cache = {} if pl_cache is None else pl_cache  # the GUI passes its own
         self.bpm = bpm or bpmdet.BpmCache(os.path.join(storage, bpmdet.BPM_FILE))
         self.jingles = rl.Jingles(s)  # one for every folder source: the count goes on across a switch
+        filecheck.for_storage(storage).speech = self.jingles.is_jingle  # pauses in a jingle are not broken parts
         self.lock = threading.RLock()
         self.stop_all = threading.Event()
         self.schedule = sched.Scheduler(self)  # shows at set times, once the radio is set
@@ -485,6 +535,11 @@ class Station:
         lo, hi = rl.NORM_LUFS
         r.norm_lufs = max(lo, min(hi, int(s["norm_lufs"]))) if s["norm_on"] else None
         r.master.configure(s)
+        if r.plugins.folder:
+            r.plugins.configure(s)
+        else:
+            r.plugins.open(plugins.default_folder(self.settings_file) if self.settings_file
+                           else os.path.join(self.storage, "plugins"), s)
         rl.set_frame_ms(int(s["frame_ms"]))  # quality, live
         rl.set_phone_60(s["phone_60"])
         r.show_name = show_clean(s.get("show_name"))
@@ -522,10 +577,12 @@ class Station:
         return f"switching to {rl.source_label(src)}"
 
     # one command line -> reply lines
-    def run(self, line, who="terminal", remote=False):
-        raw = re.match(r"\s*(chat\s+say|chat\s+topic|page\s+text|page\s+name|master\s+set\s+\w+|master\s+(?:import|export|save|delete)|lyrics\s+search|show|transmission|name|reply\s+\w+)"
-                       r"\s+(.*\S)\s*$", line, re.I | re.S)
-        args = raw.group(1).split() + [raw.group(2)] if raw else split_line(line)  # free text: kept as typed
+    def run(self, line, who="terminal", remote=False, local=False):
+        """local: the web page opened on this computer, which may also give paths of this computer."""
+        raw = re.match(r"\s*(chat\s+say|chat\s+topic|page\s+text|page\s+name|master\s+set\s+\w+|master\s+(?:import|export|save|delete)|lyrics\s+search|show|transmission|name|reply\s+\w+|schedule\s+put|plugins\s+set\s+\S+\s+\S+|plugins\s+apply\s+\S+|art\s+(?:keep|set)\s+\w+\s+\S+|web\s+password)"
+                       r"\s+(.+)", line, re.I | re.S)  # rest taken by slicing below: no backtracking on long spaces
+        rest = raw.group(2).strip() if raw else ""
+        args = raw.group(1).split() + [rest] if rest else split_line(line)  # free text: kept as typed
         if not args:
             return []
         cmd, a = args[0].lower(), args[1:]
@@ -540,17 +597,22 @@ class Station:
             low = [w.lower() for w in a]
             # the remote window (who "remote ...") may shut down when the owner allowed it from the terminal
             link_off = cmd == "shutdown" and not a and who.startswith("remote ") and self.s.get("remote_shutdown")
-            if (cmd.replace("-", "_") in REMOTE_BLOCKED and (a or cmd not in REMOTE_BARE) and not link_off) \
+            here = local and (cmd in ("add", "import") or (cmd == "source" and low[:1] == ["folder"])
+                              or (cmd == "cover" and low[:1] in (["logo"], ["default"])))
+            if not here and ((cmd.replace("-", "_") in REMOTE_BLOCKED and (a or cmd not in REMOTE_BARE) and not link_off) \
                     or (cmd == "source" and low[:1] == ["folder"] and not self.known_folder(" ".join(a[1:]))) \
                     or (cmd == "page" and low[:1] == ["file"] and len(a) > 1 and low[1] not in ("on", "off")) \
                     or (cmd == "schedule" and low[:1] == ["add"]) \
                     or (cmd == "cover" and low[:1] in (["logo"], ["default"]) and len(a) > 1 and low[1] not in ("name", "none")) \
-                    or (cmd == "master" and low[:1] == ["import"] and not _unquote(" ".join(a[1:])).startswith("{")):
-                raise CtlError(f"{line.strip()}: only from the station's terminal")
+                    or (cmd == "master" and low[:1] == ["import"] and not _unquote(" ".join(a[1:])).startswith("{"))):
+                raise CtlError(f"{log_line(line)}: only from the station's terminal")
+            if cmd == "schedule" and low[:1] == ["put"] and not self._remote_show_ok(a[1:]):
+                raise CtlError("from afar a show plays a known folder of the station (folders lists them), "
+                               "or a file or folder inside one")
             if cmd == "lxmf" and [w for w in low if w != "admin"][:1] in (["off"], ["no"], ["0"], ["false"]):
                 raise CtlError(f"{line.strip()}: only from the station's terminal (it would cut this channel)")
         if not (cmd in READ_ONLY or (cmd in READ_ONLY_BARE and not a) or (cmd == "reply" and len(a) == 1)):
-            RNS.log(f"Control ({who}): {line.strip()}", RNS.LOG_NOTICE)
+            RNS.log(f"Control ({who}): {log_line(line)}", RNS.LOG_NOTICE)
         w = who.split()
         with self.lock:
             self.asker = w[1] if len(w) > 1 and w[0] == "LXMF" else None
@@ -733,6 +795,94 @@ class Station:
             out.append(f"on air: {cv}, {size} bytes")
         return out
 
+    def c_art(self, a):
+        """Pictures of the art plugin kept as real ones: keep, use as logo / default / folder cover, restore."""
+        r, low = self.radio, [w.lower() for w in a]
+        st = r.art_studio
+        usage = ("art | art keep logo|cover [PLUGIN] | art set logo|cover [PLUGIN] | art kept | art use N logo|default|folder | art delete N | "
+                 "art backups | art restore N")
+        try:
+            if low[:1] == ["keep"] and len(a) in (2, 3, 4) and low[1] in ("logo", "cover"):
+                vals = _json_dict(a[3]) if len(a) == 4 else None
+                return f"kept: {st.keep(low[1], a[2] if len(a) > 2 else None, vals)}"
+            if low[:1] == ["set"] and len(a) in (2, 3, 4) and low[1] in ("logo", "cover"):
+                if low[1] == "cover":
+                    st.on_air_folder()  # none on air: said before a picture is kept
+                vals = _json_dict(a[3]) if len(a) == 4 else None
+                name = st.keep(low[1], a[2] if len(a) > 2 else None, vals)
+                return self._art_put(st.path("kept", name), "logo" if low[1] == "logo" else "folder", name)
+            if low == ["kept"]:
+                names = st.kept()
+                return [f"{i}  {n}" for i, n in enumerate(names, 1)] or ["nothing kept yet (art keep logo|cover)"]
+            if low == ["backups"]:
+                names = st.backups()
+                return [f"{i}  {n}" for i, n in enumerate(names, 1)] or ["no backups"]
+            if low[:1] == ["delete"] and len(a) == 2:
+                name = st.pick("kept", a[1])
+                st.delete(name)
+                return f"deleted {name}"
+            if low[:1] == ["use"] and len(a) == 3 and low[2] in ("logo", "default", "folder"):
+                name = st.pick("kept", a[1])
+                return self._art_put(st.path("kept", name), low[2], name)
+            if low[:1] == ["restore"] and len(a) == 2:
+                name = st.pick("backup", a[1])
+                what, folder = st.backup_target(name)
+                out = self._art_put(st.path("backup", name), what, name, folder)
+                st.forget_backup(name)
+                os.remove(st.path("backup", name))
+                return out
+        except (ValueError, OSError) as e:
+            raise CtlError(str(e)) from None
+        if a:
+            raise CtlError(usage)
+        p = r.plugins.art_p
+        return [f"art plugin: {p.name if p else 'none on'}", f"kept: {len(st.kept())} in {st.kept_dir}",
+                f"backups: {len(st.backups())} in {st.backup_dir}", usage]
+
+    def _art_put(self, src, what, name, folder=""):
+        """A kept or backup picture becomes the logo, the default cover or a folder's cover; the old one is backed up."""
+        r, st = self.radio, self.radio.art_studio
+        if what == "folder":
+            folder = folder or st.on_air_folder()
+            b = st.set_folder_cover(src, folder)
+            note = self._art_uncover(what)
+            r.covers.forget()  # the cover on air is looked up again
+            _, info = st.now()
+            track = info.get("path") if info and info["folder"] == folder else ""
+            own = covers.find_cover(track, r.storage) if track else None
+            if own and os.path.normcase(own) != os.path.normcase(st.folder_cover(folder) or ""):
+                note += " (the track on air keeps its own cover)"
+            return f"{name}: cover of the folder {folder}" + (f" (old one in backup: {b})" if b else "") + note
+        b = st.backup_logo(what)
+        dst = r.covers.save_logo(src, "logo" if what == "logo" else "default_cover")
+        if what == "logo":
+            self.set(logo=dst)
+            r.logo_path = dst
+        else:
+            self.set(default_cover=dst)
+            r.default_cover = dst
+        note = self._art_uncover(what)
+        r.covers.forget()
+        return f"{name}: {'logo' if what == 'logo' else 'default cover'}" + (f" (old one in backup: {b})" if b else "") \
+            + note + self.saved_note()
+
+    def _art_uncover(self, what):
+        """A picture just chosen must be seen: an art plugin on Every picture would draw over it."""
+        h = self.radio.plugins
+        p = h.art_p if h else None
+        if p is None:
+            return ""
+        draw = p.values.get("draw")
+        if what == "default":
+            return "" if draw == "Logo only" else f" (seen only where {p.name} draws no cover: Draw = Logo only)"
+        if p.values.get("use_on") != "Every picture" or draw == ("Covers only" if what == "logo" else "Logo only"):
+            return ""
+        vals = {"draw": "Covers only"} if what == "logo" and draw == "Logo and covers" else {"use_on": "Missing pictures"}
+        h.set_params(self.s, p.file, vals)
+        self.set(plugins=self.s["plugins"])
+        k, v = next(iter(vals.items()))
+        return f" ({p.name}: {'Draw' if k == 'draw' else 'Use on'} is now {v})"
+
     def c_hearts(self, a):
         """Hearts to the station: how many, who, clear."""
         r = self.radio
@@ -876,8 +1026,7 @@ class Station:
         r = self.radio
         if a:
             return self._announce_set(a)
-        if not r.on_air:
-            r.name = self.station_name()
+        r.name = self.station_name()
         if r.announce():
             return "announcing"
         return (f"held: one announce every {rl.ANNOUNCE_MIN_GAP // 60} min at most, "
@@ -1334,6 +1483,34 @@ class Station:
         return ("remote control window: everything but terminal-only commands, folders from the folders list; "
                 f"shutdown {'allowed' if self.s.get('remote_shutdown') else 'not allowed'}") + (self.saved_note() if a else "")
 
+    def c_web(self, a):
+        import station_web
+        low = [w.lower() for w in a]
+        if low[:1] == ["password"]:
+            pw = _unquote(a[1]) if len(a) == 2 else ""
+            if len(pw) < station_web.PW_MIN:
+                raise CtlError(f"web password TEXT: at least {station_web.PW_MIN} characters")
+            self.set(web_pw=station_web.hash_password(pw))
+            station_web.forget_sessions(self.storage)  # a new password: every browser logs in again
+        elif low == ["logout"]:
+            station_web.forget_sessions(self.storage)
+        elif low[:1] == ["port"] and len(a) == 2:
+            self.set(web_port=_num(a[1], 1024, 65535, int))
+        elif low[:1] == ["lan"] and len(a) == 2:
+            self.set(web_lan=_onoff(a[1]))
+        elif len(a) == 1:
+            on = _onoff(a[0])
+            if on and not self.s.get("web_pw"):
+                raise CtlError("web password TEXT first")
+            self.set(web_on=on)
+        elif a:
+            raise CtlError("web | web on|off | web port N | web lan on|off | web password TEXT | web logout")
+        web = getattr(self.radio, "web", None) if self.radio else None
+        state = web.apply() if web else ("on at the next start" if self.s.get("web_on") else "off")
+        return (f"web control page: {state}; port {self.s.get('web_port')}, "
+                + ("other computers too" if self.s.get("web_lan") else "this computer only")
+                + f", password {'set' if self.s.get('web_pw') else 'not set'}") + (self.saved_note() if a else "")
+
     def remember_folder(self, path):
         """Kept in the settings (newest first, 20 at most): a remote can go back to it."""
         path = os.path.abspath(path)
@@ -1506,6 +1683,8 @@ class Station:
             self.set(jingle_min=int(_num(rest, 1, 240)))
         elif k == "order" and rest.lower() in rl.JINGLE_ORDERS:
             self.set(jingle_order=rest.lower())
+        elif k == "fade" and rest.lower() in rl.JINGLE_FADES:
+            self.set(jingle_fade=rest.lower())
         elif k == "show" and rest:
             self.set(jingle_show=_onoff(rest))
         elif k == "remove" and rest.isdigit():
@@ -1602,7 +1781,10 @@ class Station:
         r = self.bpm.get(p) or {}
         dur = _mmss(r["dur"]) if r.get("dur") else ""
         b = f"{r['bpm']:.1f}" if r.get("bpm") else ""
-        return f"{n:>4} {mark} {'♪ ' if self.jingles.is_jingle(p) else ''}{pl.rel(p)}" + (f"  [{dur}" + (f" {b} BPM" if b else "") + "]" if dur or b else "")
+        why = filecheck.for_storage(self.storage).status(p)
+        mark = "!" if why else mark
+        return f"{n:>4} {mark} {'♪ ' if self.jingles.is_jingle(p) else ''}{pl.rel(p)}" + (f"  [{dur}" + (f" {b} BPM" if b else "") + "]" if dur or b else "") + \
+            (f"  broken: {why}" if why else "")
 
     def c_list(self, a):
         pl = self._pl()
@@ -1802,6 +1984,29 @@ class Station:
         self.bpm.want(paths, force=True)
         return f"BPM: analysing {len(paths)} track(s) again"
 
+    def c_check(self, a):
+        pl = self._pl()
+        c = filecheck.for_storage(self.storage)
+        if not a:
+            items = pl.items()
+            bad = [f"{i + 1:>4} ! {pl.rel(p)}  {c.status(p)}" for i, p in enumerate(items) if c.broken(p)]
+            todo = sum(1 for p in items if c.status(p) is None)
+            head = f"checking {c.done + 1}/{c.total}" if c.running() else \
+                f"{len(bad)} broken, {todo} not checked" + (": check all" if todo else "")
+            return [head] + bad
+        if a == ["stop"]:
+            if not c.running():
+                return "no check running"
+            c.stop()
+            return "check stopped, results so far kept"
+        if c.running():
+            raise CtlError(f"already checking {c.done + 1}/{c.total}: check stop")
+        again = a != ["all"]
+        c.start(pl.items() if not again else self._tracks(pl, a), force=again,
+                done=lambda n, bad: RNS.log(f"Check files: {n} checked, {bad} broken"))
+        return f"checking {c.total} file(s), broken ones are not played: check shows the result" if c.total \
+            else "all files already checked"
+
     def c_confirm(self, a):
         if not a:
             return f"confirm {'on' if self.s.get('confirm_play') else 'off'}"
@@ -1865,6 +2070,79 @@ class Station:
         self.set(**{key: int(round(val)) if isinstance(ref, int) and not isinstance(ref, bool) else val})
         self.apply_output()
         return f"master {key} {json.dumps(self.s[key])}" + self.saved_note()
+
+    def c_plugins(self, a):
+        h = self.radio.plugins if self.radio else None
+        if h is None:
+            raise CtlError("the station is not ready yet")
+        low = [x.lower() for x in a]
+        usage = "plugins | plugins on|off NAME | plugins NAME | plugins set NAME KEY VALUE | plugins apply NAME {JSON} | plugins up|down NAME | plugins reload"
+        if not a:
+            rows = h.state()
+            out = [f"{'on ' if r['on'] else 'off'}  {r['kind'] or '?':7}  {os.path.splitext(r['file'])[0]:18}  {r['name']}"
+                   + (f"  {r['ms']:.1f} ms" if r["on"] and r["kind"] == "dsp" else "")
+                   + (f"  ERROR {r['error']}" if r["error"] else "") for r in rows]
+            return (out or ["no plugins"]) + [f"folder: {h.folder}"]
+        if low[0] == "reload" and len(a) == 1:
+            h.save_to(self.s)
+            h.load()
+            self.set(plugins=self.s["plugins"])
+            return self.c_plugins([])
+        if low[0] in ("on", "off", "up", "down") and len(a) > 1:
+            name = " ".join(a[1:])
+            p = (h.set_on(self.s, name, low[0] == "on") if low[0] in ("on", "off")
+                 else h.move(self.s, name, -1 if low[0] == "up" else 1))
+            if p is None:
+                raise CtlError(f"no plugin {name}: plugins lists them")
+            self.set(plugins=self.s["plugins"])
+            if low[0] in ("up", "down"):
+                return self.c_plugins([])
+            return [f"{p.name} {'on' if p.on else 'off'}" + (f": {p.error}" if p.error else "")]
+        if low[0] == "set" and len(a) >= 4:
+            p = h.find(a[1])
+            if p is None:
+                raise CtlError(f"no plugin {a[1]}: plugins lists them")
+            if a[2] not in p.spec:
+                raise CtlError(f"{p.name} settings: " + (", ".join(p.spec) or "none"))
+            sp, raw = p.spec[a[2]], _unquote(" ".join(a[3:]))  # "" = an empty text
+            val = (_onoff(raw) if isinstance(sp, bool) else raw if isinstance(sp, (list, str))
+                   else _num(raw, sp[0], sp[1]))
+            if isinstance(sp, list) and raw not in sp:
+                raise CtlError(f"{a[2]}: " + " | ".join(sp))
+            h.set_param(self.s, p.file, a[2], val)
+            self.set(plugins=self.s["plugins"])
+            return self._plugin_lines(p)
+        if low[0] == "apply" and len(a) == 3:
+            p = h.find(a[1])
+            if p is None:
+                raise CtlError(f"no plugin {a[1]}: plugins lists them")
+            vals = _json_dict(a[2])
+            bad = [k for k in vals if k not in p.spec]
+            if bad:
+                raise CtlError(f"{p.name} has no setting {bad[0]}")
+            h.set_params(self.s, p.file, vals)
+            self.set(plugins=self.s["plugins"])
+            return f"{p.name}: settings applied" + ("" if p.on else " (the plugin is off)")
+        p = h.find(" ".join(a))
+        if p is None:
+            raise CtlError(usage)
+        return self._plugin_lines(p)
+
+    def _plugin_lines(self, p):
+        out = [f"{p.name} ({p.file}, {p.kind or '?'}) {'on' if p.on else 'off'}" + (f"  ERROR {p.error}" if p.error else "")]
+        if p.about:
+            out.append("  " + p.about)
+        for k, sp in p.spec.items():
+            v = p.values.get(k)
+            if isinstance(sp, bool):
+                out.append(f"  {k:12} {'on' if v else 'off'}   (on|off)")
+            elif isinstance(sp, str):
+                out.append(f"  {k:12} {v}   (text)")
+            elif isinstance(sp, list):
+                out.append(f"  {k:12} {v}   ({' | '.join(sp)})")
+            else:
+                out.append(f"  {k:12} {v:g} {sp[3] if len(sp) > 3 else ''}   ({sp[0]:g}..{sp[1]:g})".rstrip())
+        return out
 
     def c_master(self, a):
         s = self.s
@@ -2136,7 +2414,12 @@ class Station:
             return self.radio.name
         self.set(name=name)
         self.apply_output()
-        return f"name {self.station_name()}" + (" (on air: from the next onair)" if self.radio.on_air else "") +             self.saved_note()
+        r = self.radio
+        note = ""
+        if r.on_air:  # live: players see it with the announce, held ones go out by themselves
+            r.name = self.station_name()
+            note = " (announced)" if r.announce() else f" (announced in {_mmss(r.announce_wait())})"
+        return f"name {self.station_name()}{note}" + self.saved_note()
 
     def c_show(self, a):
         show = show_clean(" ".join(a))
@@ -2149,6 +2432,41 @@ class Station:
         return (f"show {show}" if show else "show off") + self.saved_note()
 
     c_transmission = c_show
+
+    @staticmethod
+    def _show_json(a):
+        """schedule put: the show as JSON, only its own keys, days 0..6."""
+        try:
+            e = json.loads(" ".join(a))
+        except ValueError:
+            e = None
+        if not isinstance(e, dict) or not isinstance(e.get("path"), str) or not isinstance(e.get("start"), str):
+            raise CtlError('schedule put {"days": [0..6], "start": "HH:MM", "end": "HH:MM" or "", "path": "...", '
+                           '"show": "...", "shuffle": false, "on": true, "id": "..." to change one}')
+        days = e.get("days")
+        if not (isinstance(days, list) and days and all(type(d) is int and 0 <= d <= 6 for d in days)):
+            raise CtlError("days: a list of 0 (Mon) .. 6 (Sun), at least one")
+        out = {k: e[k] for k in ("id", "days", "start", "end", "path", "show", "shuffle", "on") if k in e}
+        for k in ("id", "end", "show"):
+            if out.get(k) is not None and not isinstance(out[k], str):
+                raise CtlError(f"{k}: a text")
+        return out
+
+    def _remote_show_ok(self, a):
+        """A show from the remote window: its path inside a known folder, or the one it already has."""
+        try:
+            e = self._show_json(a)
+        except CtlError:
+            return True  # c_schedule answers what is wrong
+        p = os.path.normcase(os.path.abspath(os.path.expanduser(e["path"])))
+        old = self.schedule.find(e["id"]) if e.get("id") else None
+        if old and old["id"] == e["id"] and os.path.normcase(old["path"]) == p:
+            return True
+        for k in self.known_folders():
+            k = os.path.normcase(k)
+            if p == k or p.startswith(k.rstrip("\\/") + os.sep):
+                return True
+        return False
 
     def c_schedule(self, a):
         sc = self.schedule
@@ -2168,6 +2486,17 @@ class Station:
             except ValueError as ex:
                 raise CtlError(str(ex))
             return f"scheduled: {sc.label(e)}"
+        if what == "put":
+            e = self._show_json(a[1:])
+            if not sched.show_paths(e["path"]):
+                raise CtlError(f"no audio file in {e['path']}: a file, or a folder with tracks")
+            if e.get("id") and (sc.find(e["id"]) or {}).get("id") != e["id"]:
+                raise CtlError("that show is gone (schedule lists them)")
+            try:
+                new = sc.put(e)
+            except (ValueError, KeyError, TypeError) as ex:
+                raise CtlError(f"{ex} (times as HH:MM)")
+            return f"{'changed' if e.get('id') else 'scheduled'}: {sc.label(new)}"
         if what == "stop":
             return sc.end_show("by command")
         if len(a) < 2:
