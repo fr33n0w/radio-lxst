@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>radio-lxst web control</title>
+<link rel="icon" href="/static/icon.png">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/themefx.js" defer></script>
+<script src="/static/themeedit.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+
+<div id="login" class="login" hidden>
+  <form id="loginForm" class="login-box">
+    <div class="brand"><img src="/static/icon.png" alt=""><span class="title">radio-lxst</span><span class="dim">web control</span></div>
+    <div id="loginName" class="dim"></div>
+    <label for="pw">Password</label>
+    <input id="pw" type="password" autocomplete="current-password" autofocus>
+    <button type="submit">Log in</button>
+    <div id="loginErr" class="err"></div>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <div class="top">
+    <span class="title">radio-lxst</span><span class="dim">&nbsp; web control</span>
+    <span id="conn" class="dim conn"></span>
+    <span class="grow"></span>
+    <span class="menu">
+      <button type="button" id="viewBtn" aria-haspopup="true" aria-expanded="false">View &#9662;</button>
+      <span class="menu-pop" id="viewPop" hidden>
+        <span class="mi"><input type="checkbox" id="vCover" checked><label for="vCover">Cover</label></span>
+        <span class="mi"><input type="checkbox" id="vWave" checked><label for="vWave">Waveform</label></span>
+        <span class="mi"><input type="checkbox" id="vSpec" checked><label for="vSpec">Spectrum</label></span>
+        <span class="mi"><input type="checkbox" id="vFx" checked><label for="vFx">Effects</label></span>
+      </span>
+    </span>
+    <label for="theme" class="dim">Theme</label>
+    <select id="theme"></select>
+    <button type="button" id="thEdit" title="Theme editor: colours, progress bar, effect, fonts">Edit</button>
+    <button id="logout">Log out</button>
+  </div>
+
+  <div class="lcd-wrap"><canvas id="lcd"></canvas></div>
+
+  <div id="forLbl" class="for"></div>
+  <div class="bar">
+    <button id="bAir" class="air">&#9654; On air</button>
+    <button id="bStop" class="stop">&#9632; Stop station</button>
+    <button id="bNext" class="next">&#9197; Next track now</button>
+    <button id="bAnn">Announce now</button>
+    <button id="bCopy">Copy station call ID</button>
+    <button id="bRestart" class="restart">&#8635; Restart station</button>
+    <button id="bMaster">Master DSP off</button>
+    <button id="bOff" class="stop">Shut down station</button>
+  </div>
+  <div id="ask" class="ask" hidden>
+    <span id="askLbl"></span>
+    <button id="askGo"></button>
+    <button id="askNo">Cancel</button>
+  </div>
+
+  <div class="mix">
+    <span class="dim">VOLUME</span>
+    <input type="range" id="gain" min="-24" max="12" step="0.5" value="0">
+    <span id="gainLbl" class="lcdtxt"></span>
+    <input type="checkbox" id="lim"><label for="lim">Limiter</label>
+    <label for="ceil" class="dim">ceiling</label>
+    <input type="number" id="ceil" min="-12" max="0" step="0.5" value="-2">
+    <span class="dim">dB</span>
+    <input type="checkbox" id="norm"><label for="norm">Normalize</label>
+    <select id="lufs"></select>
+    <span class="dim">LUFS</span>
+    <label for="monQ" class="dim gapl" title="MON on the display: what goes on air, in this browser">MON</label>
+    <select id="monQ" title="Hear the station as players of this quality hear it"></select>
+    <input type="range" id="monVol" min="0" max="100" step="1" value="80" class="vshort" aria-label="MON volume in this browser" title="MON volume in this browser">
+  </div>
+
+  <div class="frow">
+    <label for="folder" class="dim">FOLDER</label>
+    <select id="folder"></select>
+    <button id="bFolder">Put on air</button>
+    <span id="folderLbl" class="dim"></span>
+  </div>
+
+  <div class="tabs" id="tabs"></div>
+  <div class="panel" id="panel">
+    <div class="tab" data-tab="Listeners">
+      <div class="tablewrap">
+        <table class="grid" id="lstTable">
+          <thead><tr><th>Listener</th><th>Name</th><th>Client</th><th>Sub</th><th>Quality</th><th>Time</th><th>kbit/s</th><th>Lost</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div id="lstInfo" class="dim info"></div>
+    </div>
+    <div class="tab form" data-tab="Input" id="tabInput">
+      <div class="row"><input type="radio" name="in_mode" id="in_mode_url" data-k="mode" value="url"><label for="in_mode_url">Existing stream (Icecast, Shoutcast, Zeno, any http audio)</label></div>
+      <div class="row in"><input type="text" class="wide" data-k="url" data-typed aria-label="Stream address"></div>
+      <div class="row"><input type="radio" name="in_mode" id="in_mode_folder" data-k="mode" value="folder"><label for="in_mode_folder">Folder playlist, subfolders included (mp3, ogg, opus, flac, wav, m4a)</label></div>
+      <div class="row in"><select class="wide" data-k="folder" id="inFolder" aria-label="Folder"></select><button type="button" id="inBrowse" class="here" hidden>Folder...</button><span class="dim">folders the station used before</span></div>
+      <div class="row in">
+        <input type="checkbox" id="in_shuffle" data-k="shuffle"><label for="in_shuffle">Shuffle every round</label>
+        <button type="button" id="inNext">Next track</button>
+      </div>
+      <div class="row in">
+        <input type="checkbox" id="in_fade_on" data-k="fade_on"><label for="in_fade_on">Fade in/out</label>
+        <input type="number" class="n3" min="1" max="30" data-k="fade_s" data-typed aria-label="Fade seconds"><span class="dim">s</span>
+        <input type="checkbox" id="in_mix_on" data-k="mix_on"><label for="in_mix_on">Mix tracks</label>
+        <input type="number" class="n3" min="1" max="30" data-k="mix_s" data-typed aria-label="Mix seconds"><span class="dim">s</span>
+        <input type="checkbox" id="in_trim" data-k="trim_silence"><label for="in_trim">Remove gaps (silence between tracks)</label>
+      </div>
+      <div class="row in">
+        <input type="checkbox" id="in_beat_on" data-k="beat_on"><label for="in_beat_on">Beatmix (experimental)</label>
+        <select data-k="beat_n" id="inBeatN" aria-label="Beats"></select><span class="dim">beats</span>
+        <input type="checkbox" id="in_loop_out" data-k="loop_out"><label for="in_loop_out">Loop out</label>
+        <input type="checkbox" id="in_loop_in" data-k="loop_in"><label for="in_loop_in">Loop in</label>
+        <select data-k="loop_n" id="inLoopN" aria-label="Loop beats"></select><span class="dim">beats x</span>
+        <select data-k="loop_times" id="inLoopTimes" aria-label="Loop times"></select>
+      </div>
+      <div class="row in dim">Beatmix needs a BPM on both tracks (else Mix/Fade); Mix wins over Fade; applies from the next track</div>
+      <div class="row in">
+        <input type="checkbox" id="in_jg_on" data-k="jingle_on"><label for="in_jg_on">Jingles every</label>
+        <input type="number" class="n3" min="1" max="99" data-k="jingle_every" data-typed aria-label="Jingle every tracks"><span class="dim">tracks or</span>
+        <input type="number" class="n4" min="1" max="240" data-k="jingle_min" data-typed aria-label="Jingle every minutes"><span class="dim">min stream</span>
+        <input type="radio" name="in_jg_order" id="in_jg_name" data-k="jingle_order" value="name"><label for="in_jg_name">By name</label>
+        <input type="radio" name="in_jg_order" id="in_jg_random" data-k="jingle_order" value="random"><label for="in_jg_random">Random</label>
+        <input type="checkbox" id="in_jg_show" data-k="jingle_show"><label for="in_jg_show">Show in playlist</label>
+        <label for="inJgFade" class="dim">fade</label><select data-k="jingle_fade" id="inJgFade"></select>
+      </div>
+      <div class="row in">
+        <label for="inJgFolder" class="dim">jingle folder</label>
+        <input type="text" class="wide" id="inJgFolder" data-k="jingle_folder" data-typed>
+        <button type="button" id="inJgBrowse" class="here" hidden>Folder...</button>
+        <span id="inJgInfo" class="dim">jingle folder on the station</span>
+      </div>
+      <div class="row"><input type="radio" name="in_mode" id="in_mode_line" data-k="mode" value="line"><label for="in_mode_line">Line input (mic, sound card, VB-Cable, SDR app, Loopback = what the PC plays)</label></div>
+      <div class="row in"><select class="wide" data-k="input_device" id="inDev" aria-label="Input device"></select><button type="button" id="inRefresh">Refresh</button></div>
+      <div class="row bottom"><button type="button" id="inSwitch" class="air">Switch now</button><span id="inInfo" class="dim pre"></span></div>
+    </div>
+    <div class="tab" data-tab="Playlist" id="tabPlaylist">
+      <div class="plhead">
+        <span id="plInfo" class="dim"></span>
+        <label for="plFind">Search</label>
+        <input type="text" id="plFind" autocomplete="off" spellcheck="false">
+        <button type="button" id="plFindX" title="Clear the search">&#10005;</button>
+        <span id="plFound" class="dim"></span>
+        <span class="grow"></span>
+        <input type="checkbox" id="plConfirm"><label for="plConfirm">Ask before changing track on air</label>
+      </div>
+      <div class="plbody">
+        <div class="tablewrap" id="plWrap" tabindex="0">
+          <table class="grid pl" id="plTable">
+            <thead><tr><th class="num">#</th><th>Track (drag to move)</th><th class="num">Length</th><th class="num">BPM</th><th class="num">Gain dB</th><th class="c">Played</th><th class="num">Plays</th><th>Last played</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="plside">
+          <button type="button" id="plUp" title="Move up">&#9650;</button>
+          <button type="button" id="plDown" title="Move down">&#9660;</button>
+          <button type="button" id="plFiles" class="gap here" hidden title="Tracks from anywhere on the station's computer: they stay in their folders">+ Files</button>
+          <button type="button" id="plFolder" class="here" hidden>+ Folder</button>
+          <button type="button" id="plPlaylist" class="here" hidden>+ Playlist</button>
+          <button type="button" id="plJingle" class="gapj">+ Jingle</button>
+          <button type="button" id="plRemove">Remove</button>
+          <button type="button" id="plClear">Clear</button>
+          <button type="button" id="plCheck" class="gap" title="Find broken files (silent parts, decode errors): shown in red and not played. With tracks selected: those again">Check files</button>
+        </div>
+      </div>
+      <div class="plbtns">
+        <button type="button" id="plPlay">Play now</button>
+        <button type="button" id="plQueue">Queue next</button>
+        <button type="button" id="plSkip">Next track now</button>
+        <button type="button" id="plUnplayed">Set unplayed</button>
+      </div>
+      <div class="plbtns">
+        <button type="button" id="plShuffle">Shuffle</button>
+        <select id="plSort" aria-label="Sort">
+          <option value="">Sort...</option>
+          <option value="sort name">Title A-Z</option><option value="sort name desc">Title Z-A</option>
+          <option value="sort bpm">BPM low to high</option><option value="sort bpm desc">BPM high to low</option>
+          <option value="sort len">Shortest first</option><option value="sort len desc">Longest first</option>
+          <option value="sort plays desc">Most played</option><option value="sort plays">Least played</option>
+          <option value="sort fresh">Not played yet first</option>
+          <option value="sort last">Played longest ago first</option><option value="sort last desc">Played most recently first</option>
+          <option value="sort random">Randomize list</option>
+        </select>
+        <button type="button" id="plBpm">Detect BPM</button>
+        <button type="button" id="plRescan">Rescan</button>
+      </div>
+      <div id="plAsk" class="ask" hidden><span id="plAskText"></span><span class="grow"></span><button type="button" id="plAskYes">Play</button><button type="button" id="plAskNo">Cancel</button></div>
+      <div class="dim">Double click = play now, Queue next = after the track on air. Played = since the station started. Tracks are added on the station. Click, Ctrl+click and Shift+click select.</div>
+    </div>
+    <div class="tab form" data-tab="Settings" id="tabSettings">
+      <div class="grid2">
+        <div class="col">
+          <div class="row"><label for="set_name" class="lbl">Station name</label><input type="text" id="set_name" data-k="name" data-typed class="w36">
+            <label for="set_slots">Listener slots</label><input type="number" id="set_slots" class="n3" min="0" max="99" data-k="slots" data-typed></div>
+          <div class="row"><span class="lbl"></span><span class="dim">slots: 0 = no limit; when full new callers get BUSY</span></div>
+          <div class="row"><label for="set_show" class="lbl">Transmission name</label><input type="text" id="set_show" data-k="show_name" data-typed class="w36"
+              title='Show or playlist, live: "NAME | track"; empty = off'>
+            <button type="button" id="setShowOff">Off</button>
+            <input type="checkbox" id="set_hide" data-k="hide_titles"><label for="set_hide" title="Listeners, chat and LXMF see only the transmission name">Hide titles</label>
+            <span id="setHide" class="amber"></span></div>
+          <div class="row"><span class="lbl">Quality</span>
+            <input type="radio" name="set_q" id="set_q120" data-k="frame_ms" value="120"><label for="set_q120">Steady: 120 ms packets, up to 28 kbit/s (slow paths)</label></div>
+          <div class="row"><span class="lbl"></span>
+            <input type="radio" name="set_q" id="set_q60" data-k="frame_ms" value="60"><label for="set_q60">High: 60 ms packets, up to 56 kbit/s (smooth path)</label></div>
+          <div class="row"><span class="lbl">Announce</span>
+            <input type="checkbox" id="set_ann_start" data-k="announce_on_start"><label for="set_ann_start">when going on air</label>
+            <input type="checkbox" id="set_auto" data-k="auto_start"><label for="set_auto">Go on air when the program starts</label></div>
+          <div class="row"><span class="lbl"></span><label for="set_ann_every">every</label>
+            <input type="number" id="set_ann_every" class="n4" min="0" max="1440" data-k="announce_every_min" data-typed>
+            <span class="dim" id="setAnnHelp"></span></div>
+          <div class="row"><span class="lbl"></span><span id="setAnn" class="dim"></span></div>
+          <div class="row"><span class="lbl">Identity</span><span class="dim">click to copy</span></div>
+          <div class="row"><span class="lbl dim">Call ID (dial this)</span><input type="text" readonly class="copy w36" data-id="cid" aria-label="Call ID"></div>
+          <div class="row"><span class="lbl dim">LXST destination</span><input type="text" readonly class="copy w36" data-id="dest" aria-label="LXST destination"></div>
+          <div class="row"><span class="lbl dim">LXMF address</span><input type="text" readonly class="copy w36" data-id="lxmf" aria-label="LXMF address"></div>
+          <div class="row"><span class="lbl dim">NomadNet node</span><input type="text" readonly class="copy w36" data-id="node" aria-label="NomadNet node"></div>
+          <div class="row"><span class="lbl"></span><span class="dim">Export, import and a new identity: on the station only (the private key never travels)</span></div>
+          <div class="row"><span class="lbl"></span><span id="setShut" class="dim"></span></div>
+        </div>
+        <div class="col">
+          <div class="row"><input type="checkbox" id="set_p60" data-k="phone_60"><label for="set_p60">Phones always get 60 ms packets</label></div>
+          <div class="row"><input type="checkbox" id="set_lyr" data-k="send_lyrics"><label for="set_lyr">Send lyrics to players</label><span id="setLyr" class="amber"></span></div>
+          <div class="row"><input type="checkbox" id="set_relay" data-k="allow_relay"><label for="set_relay">Allow relays (Radio Relay)</label></div>
+          <div class="row"><input type="checkbox" id="set_votes" data-k="accept_votes"><label for="set_votes">Players can like and dislike (Stats: most liked)</label></div>
+          <div class="row"><input type="checkbox" id="set_covers" data-k="send_covers"><label for="set_covers">Send logo and covers to players</label></div>
+          <div class="row"><label for="set_logo_fx">Logo</label><select id="set_logo_fx" data-k="logo_fx"></select>
+            <label for="set_cover_fx">Covers</label><select id="set_cover_fx" data-k="cover_fx"></select></div>
+          <div class="row"><button type="button" id="setLogoName">Logo: the station name</button>
+            <button type="button" id="setLogoFile" class="here" hidden>Logo: a picture...</button>
+            <button type="button" id="setCoverFile" class="here" hidden>Default cover: a picture...</button>
+            <button type="button" id="setCoverNone" class="here" hidden>Default cover: none</button></div>
+          <div class="row"><label for="set_mon">Monitor</label><select id="set_mon" data-k="monitor_device"></select></div>
+          <div class="row dim">headphones on the station: MON on the display</div>
+          <div class="row"><input type="checkbox" id="set_lxmf" data-k="lxmf_on"><label for="set_lxmf">LXMF autoresponder + on-air messages</label></div>
+          <div class="row"><label for="set_lxmf_every">announce its address every</label>
+            <input type="number" id="set_lxmf_every" class="n3" min="1" max="24" data-k="lxmf_every_h" data-typed><span>hours</span></div>
+          <div class="row"><input type="checkbox" id="set_admin" data-k="lxmf_admin"><label for="set_admin">Admin commands by message</label></div>
+        </div>
+      </div>
+    </div>
+    <div class="tab form" data-tab="MASTER OUT" id="tabMaster">
+      <div class="row">
+        <input type="checkbox" id="m_on" data-m="master_on"><label for="m_on">Master DSP</label>
+        <label for="mChain" class="gapl">Preset</label><select id="mChain"></select>
+        <span id="mChainDesc" class="dim"></span>
+        <span class="grow"></span><span id="mCost" class="dim"></span>
+      </div>
+      <div class="grid2 mgrid">
+        <div class="col" id="mLeft">
+          <div class="mtitle">Filters and stereo</div>
+          <div class="row">
+            <input type="checkbox" id="m_lc" data-m="master_low_cut"><label for="m_lc" id="mLcLbl">Low cut</label>
+            <input type="checkbox" id="m_hc" data-m="master_high_cut"><label for="m_hc" id="mHcLbl">High cut</label>
+          </div>
+          <div class="row">
+            <input type="checkbox" id="m_mono" data-m="master_mono_bass"><label for="m_mono">Mono bass under</label>
+            <input type="number" class="n4" data-m="master_mono_hz" step="10" aria-label="Mono bass frequency"><span>Hz</span>
+            <label for="m_width" class="gapl">Width</label><input type="range" id="m_width" data-m="master_width" min="0" max="200" step="1" class="short">
+            <span id="mWidthLbl" class="lcdtxt"></span>
+          </div>
+          <div class="mtitle">EQ</div>
+          <div class="row">
+            <input type="checkbox" id="m_eq" data-m="master_eq_on"><label for="m_eq">EQ</label>
+            <label for="mEqPreset" class="gapl">Preset</label><select id="mEqPreset"></select>
+            <span class="dim">double click = 0</span>
+          </div>
+          <div class="eqbands" id="mBands"></div>
+          <canvas id="mCurve" width="360" height="56"></canvas>
+          <div id="mLimSec">
+            <div class="mtitle">Limiter and Normalize (as in the volume row)</div>
+            <div class="row">
+              <input type="checkbox" id="mLim"><label for="mLim">Limiter</label>
+              <label for="mCeil" class="gapl">ceiling</label><input type="number" id="mCeil" class="n4" min="-12" max="0" step="0.5"><span>dB</span>
+              <span id="mLimNow" class="dim"></span>
+            </div>
+            <div class="row">
+              <input type="checkbox" id="mNorm"><label for="mNorm">Normalize</label>
+              <label for="mLufs" class="gapl">target</label><select id="mLufs"></select><span class="dim">LUFS per track</span>
+            </div>
+          </div>
+        </div>
+        <div class="col" id="mRight">
+          <div class="mtitle">Leveler (AGC): the last 3 s to the target</div>
+          <div class="row">
+            <input type="checkbox" id="m_agc" data-m="master_agc_on"><label for="m_agc">Leveler</label>
+            <label for="m_agct" class="gapl">target</label><input type="number" id="m_agct" class="n4" data-m="master_agc_target" step="1">
+            <label for="m_agcr">LUFS &nbsp; range ±</label><input type="number" id="m_agcr" class="n4" data-m="master_agc_range" step="1"><span>dB</span>
+          </div>
+          <div class="row">
+            <label for="m_agcs">speed</label><select id="m_agcs" data-m="master_agc_speed"></select>
+            <span id="mAgcNow" class="dim"></span>
+          </div>
+          <div class="mtitle">De-esser: sharp S sounds, above 4.5 kHz</div>
+          <div class="row">
+            <input type="checkbox" id="m_de" data-m="master_deess_on"><label for="m_de">De-esser</label>
+            <label for="m_det" class="gapl">threshold</label><input type="number" id="m_det" class="n4" data-m="master_deess_thr" step="1"><span>dB</span>
+            <span id="mDeNow" class="dim"></span>
+          </div>
+          <div class="row"><span class="mtitle">Compressor</span><span id="mCompNow" class="dim"></span></div>
+          <div class="row">
+            <input type="checkbox" id="m_comp" data-m="master_comp_on"><label for="m_comp">Compressor</label>
+            <select id="mBandsMode" aria-label="Bands"><option value="1">1 band</option><option value="3">3 bands</option></select>
+            <label for="mCompPreset" class="gapl">Preset</label><select id="mCompPreset"></select>
+          </div>
+          <div id="mOne">
+            <div class="row">
+              <label for="m_cthr">Threshold</label><input type="number" id="m_cthr" class="n4" data-m="master_comp_thr" step="1"><span class="dim">dB</span>
+              <label for="m_crat" class="gapl">Ratio</label><input type="number" id="m_crat" class="n4" data-m="master_comp_ratio" step="0.5"><span class="dim">: 1</span>
+              <label for="m_cmk" class="gapl">Makeup</label><input type="number" id="m_cmk" class="n4" data-m="master_comp_makeup" step="0.5"><span class="dim">dB</span>
+            </div>
+            <div class="grbar"><div id="mGr"></div></div>
+          </div>
+          <div id="mThree" hidden>
+            <table class="mb"><thead><tr><th></th><th>Threshold dB</th><th>Ratio</th><th>Gain dB</th><th>GR</th></tr></thead><tbody id="mMb"></tbody></table>
+          </div>
+          <div class="row">
+            <label for="m_catt">Attack</label><input type="number" id="m_catt" class="n4" data-m="master_comp_attack" step="1"><span class="dim">ms</span>
+            <label for="m_crel" class="gapl">Release</label><input type="number" id="m_crel" class="n4" data-m="master_comp_release" step="10"><span class="dim">ms</span>
+            <span id="mTimesNote" class="dim"></span>
+          </div>
+          <div class="mtitle">Saturator: soft, warm peaks</div>
+          <div class="row">
+            <input type="checkbox" id="m_sat" data-m="master_sat_on"><label for="m_sat">Saturator</label>
+            <label for="m_satd" class="gapl">drive</label><input type="range" id="m_satd" data-m="master_sat_drive" min="0" max="100" step="1" class="short">
+            <span id="mSatLbl" class="lcdtxt"></span>
+          </div>
+        </div>
+      </div>
+      <div class="row mshare">
+        <span class="mtitle">Presets</span>
+        <button type="button" id="mSave">Save as preset</button>
+        <button type="button" id="mCopy">Copy</button>
+        <button type="button" id="mDownload">Export file</button>
+        <button type="button" id="mImport">Import / Paste</button>
+        <button type="button" id="mDelete">Delete</button>
+        <span id="mMsg" class="dim"></span>
+      </div>
+      <div class="row" id="mNameRow" hidden>
+        <label for="mName">Name</label><input type="text" id="mName" class="w36">
+        <label for="mDesc">Description</label><input type="text" id="mDesc" class="wide">
+        <button type="button" id="mNameOk">OK</button><button type="button" id="mNameNo">Cancel</button>
+      </div>
+      <div id="mImportRow" hidden>
+        <div class="row"><span class="dim">Paste a shared preset (what Copy gives) or pick its file:</span>
+          <input type="file" id="mFile" accept=".json,application/json" aria-label="Preset file"></div>
+        <textarea id="mText" rows="4" spellcheck="false" aria-label="Preset text"></textarea>
+        <div class="row"><button type="button" id="mImportOk">Import and put on air</button><button type="button" id="mImportNo">Cancel</button></div>
+      </div>
+    </div>
+    <div class="tab" data-tab="Console">
+      <pre id="out" class="logbox"></pre>
+      <form id="cmdForm" class="cmdrow">
+        <label for="cmd" class="dim">Command</label>
+        <input id="cmd" list="presets" autocomplete="off" spellcheck="false">
+        <datalist id="presets"></datalist>
+        <button type="submit">Send</button>
+        <button type="button" id="cHelp">help</button>
+        <button type="button" id="cStatus">status</button>
+        <button type="button" id="cClear">Clear</button>
+      </form>
+    </div>
+    <div class="tab" data-tab="Log">
+      <pre id="log" class="logbox"></pre>
+    </div>
+    <div class="tab form" data-tab="RRC Chat" id="tabChat">
+      <div class="row">
+        <input type="checkbox" id="ch_on" data-k="chat_on"><label for="ch_on">Join a chat room on an RRC hub</label>
+        <span id="chState" class="dim gapl">Not connected</span>
+        <span class="grow"></span>
+        <label for="chSize">Text size</label><select id="chSize"></select>
+      </div>
+      <div class="row">
+        <label for="ch_hub" class="lbl6">Hub</label>
+        <input type="text" id="ch_hub" data-k="chat_hub" data-typed list="chHubs" class="w44" spellcheck="false" autocomplete="off">
+        <datalist id="chHubs"></datalist>
+        <button type="button" id="chSave">Save</button><button type="button" id="chForget">Forget</button>
+        <label for="ch_room" class="gapl">Room &nbsp;#</label><input type="text" id="ch_room" data-k="chat_room" data-typed class="w16" spellcheck="false">
+        <span id="chRoomHint" class="dim"></span>
+      </div>
+      <div class="row">
+        <label for="ch_topic" class="lbl6">Topic</label>
+        <input type="text" id="ch_topic" data-k="chat_topic" data-typed class="w36" maxlength="200">
+        <span class="dim">empty = the station name</span>
+        <input type="checkbox" id="ch_lock" data-k="chat_topic_lock"><label for="ch_lock">Lock the topic (only the station changes it)</label>
+        <input type="checkbox" id="ch_cmds" data-k="chat_cmds"><label for="ch_cmds">Answer !commands</label>
+      </div>
+      <div class="row">
+        <label for="ch_np">Now playing in the room</label>
+        <select id="ch_np" data-k="chat_np"><option value="off">off</option><option value="track">each track</option><option value="every">every N min</option></select>
+        <input type="number" id="ch_np_min" class="n4" min="5" max="240" step="5" data-k="chat_np_min" data-typed aria-label="Minutes"><span class="dim">min</span>
+        <input type="checkbox" id="ch_greet" data-k="chat_greet"><label for="ch_greet">Say when a listener tunes in</label>
+        <span class="dim">(only with someone in the room)</span>
+      </div>
+      <div class="chatbody">
+        <div id="chView" class="chatview"></div>
+        <div class="chatside"><div id="chCount" class="dim"></div><div id="chMembers" class="chatmembers"></div></div>
+      </div>
+      <form id="chForm" class="cmdrow">
+        <input type="text" id="chSay" class="grow" autocomplete="off" aria-label="Message to the room" maxlength="400">
+        <button type="submit">Send</button>
+        <button type="button" id="chClear">Clear the window</button>
+      </form>
+    </div>
+    <div class="tab" data-tab="Schedule" id="tabSchedule">
+      <div id="schStatus" class="dim"></div>
+      <div class="tablewrap">
+        <table class="grid pl" id="schTable">
+          <thead><tr><th class="c">On</th><th>Days</th><th class="c">Start</th><th class="c">End</th><th>Show name</th><th>File or folder</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="plbtns">
+        <button type="button" id="schAdd">Add...</button>
+        <button type="button" id="schEdit">Edit...</button>
+        <button type="button" id="schRemove">Remove</button>
+        <button type="button" id="schToggle">On / Off</button>
+        <button type="button" id="schNow">Start now</button>
+        <button type="button" id="schStop">End show now</button>
+      </div>
+      <div class="dim">At its start time the show goes on air with a crossfade (only while on air), then the station goes back to its own source. From here a show plays a known folder of the station (Input), or a file or folder inside one. Double click = edit.</div>
+    </div>
+    <div class="tab" data-tab="Replies" id="tabReplies">
+      <div class="repbody">
+        <select id="repList" size="16" aria-label="Replies"></select>
+        <div class="repright">
+          <textarea id="repEdit" spellcheck="false" aria-label="Reply text"></textarea>
+          <div id="repPh" class="dim"></div>
+          <div class="row">
+            <button type="button" id="repSave">Save</button>
+            <button type="button" id="repDefault">Default</button>
+            <span id="repState" class="dim"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="tab form" data-tab="NomadNet" id="tabPage">
+      <div class="row"><input type="checkbox" id="pg_node" data-k="page_node"><label for="pg_node">Serve the station page as a NomadNet node</label></div>
+      <div class="row in"><span class="dim">Node address</span>
+        <input type="text" readonly class="copy w36" id="pgNode" aria-label="Node address"><span id="pgServed" class="dim"></span></div>
+      <div class="row in"><label for="pg_name" class="dim">Node name</label>
+        <input type="text" id="pg_name" data-k="page_name" data-typed class="w36"><span class="dim">empty = the station name in capitals</span></div>
+      <div class="row in"><label for="pg_ann" class="dim">Announce every</label>
+        <input type="number" id="pg_ann" class="n4" step="60" data-k="page_announce_min" data-typed><span id="pgAnnHelp" class="dim"></span></div>
+      <div class="row"><input type="checkbox" id="pg_file" data-k="page_file_on"><label for="pg_file">Also write it to a file every minute</label>
+        <span id="pgFile" class="dim"></span></div>
+      <div class="row">
+        <label for="pg_colors">Colours</label><select id="pg_colors" data-k="page_colors"></select>
+        <input type="checkbox" id="pg_stats" data-k="page_stats"><label for="pg_stats">Show the station stats</label>
+        <input type="checkbox" id="pg_top" data-k="page_top"><label for="pg_top">Most played</label>
+        <input type="checkbox" id="pg_chat" data-k="page_chat"><label for="pg_chat">RRC chat</label>
+        <input type="checkbox" id="pg_center" data-k="page_center_all"><label for="pg_center">Centre the whole page</label>
+        <span id="pgMode" class="dim gapl"></span>
+      </div>
+      <label for="pg_about">About the station</label>
+      <textarea id="pg_about" data-k="page_about" data-typed rows="3" maxlength="2000" class="lcdedit"></textarea>
+      <div>Interfaces on the page (one hop to the station)</div>
+      <div id="pgIfaces"></div>
+      <div class="row">
+        <button type="button" id="pgPreview">Preview</button>
+        <button type="button" id="pgAuto">Use the automatic page</button>
+        <span class="dim">Edit page by hand and the file path: on the station</span>
+      </div>
+    </div>
+    <div class="tab" data-tab="Stats" id="tabStats">
+      <div class="statbody">
+        <div class="tablewrap">
+          <table class="grid" id="stTable"><thead><tr><th></th><th class="num">This run</th><th class="num">All time</th></tr></thead><tbody></tbody></table>
+        </div>
+        <div class="statright">
+          <div class="tablewrap"><table class="grid" id="stTop"><thead><tr><th class="num">Plays</th><th>Most played</th></tr></thead><tbody></tbody></table></div>
+          <div class="tablewrap"><table class="grid" id="stLiked"><thead><tr><th class="num">Likes</th><th class="num">Dislikes</th><th>Most liked</th></tr></thead><tbody></tbody></table></div>
+          <div class="tablewrap"><table class="grid" id="stFans"><thead><tr><th class="num">Listened</th><th>Top listeners</th></tr></thead><tbody></tbody></table></div>
+          <div class="row"><button type="button" id="stClearTop" class="w22">Clear most played</button><button type="button" id="stClearLk" class="w22">Clear likes</button></div>
+        </div>
+      </div>
+    </div>
+    <div class="tab" data-tab="Social" id="tabSocial">
+      <div class="row">
+        <input type="checkbox" id="soOn"><label for="soOn">Players can give hearts and write comments</label>
+        <span class="grow"></span><span id="soInfo" class="dim"></span>
+      </div>
+      <div class="tablewrap">
+        <table class="grid pl" id="soCm"><thead><tr><th class="num">#</th><th>When</th><th>Who</th><th>On</th><th>Comment</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div id="soFull" class="lcdtext"></div>
+      <div class="row"><button type="button" id="soDel">Delete selected</button><button type="button" id="soClearCm" class="w22">Clear all comments</button></div>
+      <div class="sobottom">
+        <div class="socol">
+          <div class="tablewrap"><table class="grid" id="soLk"><thead><tr><th class="num">Likes</th><th class="num">Dislikes</th><th>Track</th></tr></thead><tbody></tbody></table></div>
+          <div class="row"><button type="button" id="soClearLk" class="w22">Clear likes</button></div>
+        </div>
+        <div class="socol">
+          <div class="tablewrap"><table class="grid" id="soHc"><thead><tr><th>When</th><th>Hearts</th></tr></thead><tbody></tbody></table></div>
+          <div class="row"><button type="button" id="soClearHc" class="w22">Clear hearts</button></div>
+        </div>
+      </div>
+    </div>
+    <div class="tab" data-tab="Plugins" id="tabPlugins">
+      <div class="row"><button type="button" id="plgReload" title="Read the folder again: new and changed plugins">Reload</button><span id="plgFolder" class="dim"></span></div>
+      <div id="plgNote" class="amber"></div>
+      <div class="tablewrap">
+        <table class="grid pl" id="plgTable"><thead><tr><th>Plugin</th><th>Type</th><th>On</th><th class="num">ms</th><th>Status</th></tr></thead><tbody></tbody></table>
+      </div>
+      <div class="row">
+        <button type="button" id="plgOn">On / Off</button>
+        <button type="button" id="plgUp" title="Audio plugins run in this order">Up</button>
+        <button type="button" id="plgDown">Down</button>
+        <span class="dim">Audio plugins run after the Master DSP, before volume and limiter: every listener hears them. Double click = on / off.</span>
+      </div>
+      <div class="mtitle">About</div>
+      <div id="plgAbout" class="dim">Pick a plugin.</div>
+      <div id="plgParams" class="plgparams"></div>
+      <div class="dim">Plugins are Python programs: add only plugins you trust (their files are added on the station).</div>
+    </div>
+  </div>
+
+  <div class="statusbar"><div class="status" id="status"></div><span id="use" class="dim"></span></div>
+</div>
+
+
+<div id="picker" class="picker" hidden>
+  <div class="pickbox" role="dialog" aria-labelledby="pkTitle">
+    <div class="row"><span id="pkTitle" class="mtitle"></span><span class="grow"></span><span class="dim">on the station's computer</span></div>
+    <div class="row"><span id="pkRoots"></span><button type="button" id="pkUp" title="Folder above">&#8593; Up</button>
+      <input type="text" id="pkPath" class="grow" aria-label="Folder path" spellcheck="false"><button type="button" id="pkGo">Go</button></div>
+    <div id="pkList" class="pklist" tabindex="0"></div>
+    <div class="row"><span id="pkInfo" class="dim"></span><span class="grow"></span>
+      <button type="button" id="pkAll" hidden>Select all</button>
+      <button type="button" id="pkOk">OK</button><button type="button" id="pkNo">Cancel</button></div>
+  </div>
+</div>
+
+<div id="schDlg" class="picker" hidden>
+  <div class="pickbox form" role="dialog" aria-labelledby="sdTitle">
+    <div class="row"><span id="sdTitle" class="mtitle"></span></div>
+    <div class="row"><span class="lbl">Days</span><span id="sdDays"></span>
+      <button type="button" data-days="0123456">Daily</button><button type="button" data-days="01234">Mon-Fri</button><button type="button" data-days="56">Weekend</button></div>
+    <div class="row"><label for="sdStart" class="lbl">Start</label><input type="text" id="sdStart" class="n4"><span class="dim">HH:MM, the track on air fades out</span></div>
+    <div class="row"><span class="lbl">End</span>
+      <input type="radio" name="sdEnd" id="sdEndAt" value="time"><label for="sdEndAt">at</label><input type="text" id="sdEnd" class="n4" aria-label="End time">
+      <input type="radio" name="sdEnd" id="sdEndFin" value="finish"><label for="sdEndFin">when it has played (the file, or every track of the folder once)</label></div>
+    <div class="row"><label for="sdPath" class="lbl">Play</label><input type="text" id="sdPath" class="wide" list="sdFolders" spellcheck="false"><datalist id="sdFolders"></datalist></div>
+    <div class="row"><span class="lbl"></span><span class="dim">a known folder of the station, or a file or folder inside one (path on the station)</span></div>
+    <div class="row"><label for="sdShow" class="lbl">Show name</label><input type="text" id="sdShow" class="w36"><span class="dim">the transmission name during the show (empty = unchanged)</span></div>
+    <div class="row"><span class="lbl"></span><input type="checkbox" id="sdShuffle"><label for="sdShuffle">Shuffle (folder)</label>
+      <input type="checkbox" id="sdOn"><label for="sdOn">On</label></div>
+    <div class="row"><span id="sdErr" class="amber"></span><span class="grow"></span>
+      <button type="button" id="sdSave">Save</button><button type="button" id="sdNo">Cancel</button></div>
+  </div>
+</div>
+
+<div id="thDlg" class="picker see" hidden>
+  <div class="pickbox thbox" role="dialog" aria-labelledby="thTitle">
+    <div class="row"><span id="thTitle" class="mtitle">Theme editor</span></div>
+    <div class="thgrid">
+      <label for="thStart">Start from</label><select id="thStart"></select>
+      <span class="dim thwide">everything from one theme, then change the parts</span>
+      <label for="thColors">Colours from</label><select id="thColors"></select><span></span>
+      <label for="thBar">Progress bar</label><select id="thBar"></select>
+      <label for="thFonts">Fonts from</label><select id="thFonts"></select><span></span>
+      <label for="thFx">Effect</label><select id="thFx"></select>
+      <span></span><span class="row thchk"><input type="checkbox" id="thSnow"><label for="thSnow">Snow</label>
+        <input type="checkbox" id="thBold"><label for="thBold">Bold fonts</label>
+        <button type="button" id="thRndUi">Randomize UI</button><button type="button" id="thRndTx">Randomize texts</button></span>
+    </div>
+    <div id="thCols" class="thcols"></div>
+    <div class="dim">Preview: the page shows every change, Save and use keeps it, Close goes back</div>
+    <div class="thprev"><canvas id="thPanel" width="170" height="150"></canvas><canvas id="thLcd" width="330" height="150"></canvas></div>
+    <div class="row"><label for="thName">Name</label><input type="text" id="thName" class="w18" maxlength="24" spellcheck="false">
+      <span class="thbtns">
+        <button type="button" id="thRnd">Randomize</button><button type="button" id="thSave">Save and use</button>
+        <button type="button" id="thDel">Delete</button><button type="button" id="thClose">Close</button>
+        <button type="button" id="thImport">Import</button><button type="button" id="thExport">Export</button>
+        <button type="button" id="thCopy">Copy</button><button type="button" id="thPaste">Paste</button>
+      </span></div>
+    <div class="row" id="thPasteRow" hidden><textarea id="thPasteText" rows="3" aria-label="Theme to paste" placeholder="Paste the theme here (Ctrl+V), then OK"></textarea>
+      <button type="button" id="thPasteOk">OK</button></div>
+    <div id="thStatus" class="dim"></div>
+    <input type="file" id="thFile" accept=".json,application/json" hidden>
+  </div>
+</div>
+
+<div id="pgDlg" class="picker" hidden>
+  <div class="pickbox" role="dialog" aria-label="NomadNet page preview">
+    <div class="row"><span class="mtitle">NomadNet page preview (from the station)</span><span class="grow"></span><button type="button" id="pgDlgNo">Close</button></div>
+    <pre id="pgView" class="micron"></pre>
+  </div>
+</div>
+</body>
+</html>
